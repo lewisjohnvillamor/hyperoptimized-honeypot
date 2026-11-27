@@ -1,0 +1,21 @@
+[Unit]
+Description=Bounded defensive network observer
+After=network.target
+[Service]
+DynamicUser=yes
+StateDirectory=sentinelpot
+ExecStart=/usr/local/bin/observer 127.0.0.1:8089 /var/lib/sentinelpot/events.log
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=128M
+TasksMax=16
+LimitNOFILE=512
+UMask=0077
+[Install]
+WantedBy=multi-user.target
