@@ -1,0 +1,27 @@
+name: Rust validation
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: cargo test
+      - name: Local io_uring smoke test
+        run: |
+          ./target/release/sentinelpot-uring 127.0.0.1:8088 > sensor.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          sleep 2
+          if ! kill -0 "$pid" 2>/dev/null; then
+            cat sensor.log
+            exit 1
+          fi
+          python3 -c 'import socket; [socket.create_connection(("127.0.0.1",8088),2).close() for _ in range(20)]'
+          sleep 10
+          cat sensor.log
+          grep -q 'connections_total=20 ' sensor.log
