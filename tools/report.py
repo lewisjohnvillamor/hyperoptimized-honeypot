@@ -7,7 +7,10 @@ from pathlib import Path
 
 def summarize(path):
     counts = collections.Counter()
-    for p in (path.with_suffix(".previous"), path):
+    previous = path.with_suffix(".previous")
+    if previous == path:
+        previous = path.with_suffix(".previous.previous")
+    for p in (previous, path):
         if not p.exists():
             continue
         with p.open("rb") as f:

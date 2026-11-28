@@ -1,5 +1,6 @@
 //! Local, offline summary of the bounded metadata journal.
 use std::{fs::File,io::{self,BufRead,BufReader,Read},path::Path};
+use sentinelpot_uring::previous_journal_path;
 const MAX_BYTES:u64=8*1024*1024;
 #[derive(Default)]
 struct Counts {http:u64,tcp:u64,invalid:u64}
@@ -15,6 +16,6 @@ fn count(path:&Path,c:&mut Counts)->io::Result<()> {
 fn main()->io::Result<()>{
  let path=std::env::args().nth(1).unwrap_or_else(||"events.log".into());
  let path=Path::new(&path);let mut c=Counts::default();
- count(&path.with_extension("previous"),&mut c)?;count(path,&mut c)?;
+ count(&previous_journal_path(path),&mut c)?;count(path,&mut c)?;
  println!("{{\"http\":{},\"tcp\":{},\"invalid\":{}}}",c.http,c.tcp,c.invalid);Ok(())
 }

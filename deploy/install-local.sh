@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release --bins
-cargo test
+cargo build --locked --release --bins
+cargo test --locked
 python3 tests/observer_smoke.py
 install -d -m 0755 "${DESTDIR:-}/usr/local/bin"
 install -m 0755 target/release/observer "${DESTDIR:-}/usr/local/bin/observer"

@@ -1,10 +1,12 @@
 //! Bounded defensive TCP/HTTP observation service. No credentials or payloads retained.
 use std::{io::{self,Read,Write,BufWriter},net::{TcpListener,TcpStream},time::{Instant,Duration},fs::{File,OpenOptions},path::PathBuf};
 use std::os::fd::AsRawFd;
+use sentinelpot_uring::previous_journal_path;
 const MAX:usize=128;
 const LIMIT:u64=8*1024*1024;
+const METHOD_PREFIX_BYTES: usize = 8;
 const RESPONSE:&[u8]=b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-struct Session {stream:TcpStream, deadline:Instant, sent:usize, responding:bool}
+struct Session {stream:TcpStream, deadline:Instant, sent:usize, responding:bool, method_prefix: [u8; METHOD_PREFIX_BYTES], prefix_len: usize}
 struct Journal {file:BufWriter<File>,path:PathBuf,size:u64}
 impl Journal {
  fn open(path:PathBuf)->io::Result<Self>{let file=OpenOptions::new().create(true).append(true).open(&path)?;let size=file.metadata()?.len();Ok(Self{file:BufWriter::with_capacity(16384,file),path,size})}
@@ -16,15 +18,26 @@ impl Journal {
   if self.size+record_len>LIMIT {
    self.file.flush()?;
    self.file.get_ref().sync_data()?;
-   std::fs::rename(&self.path,self.path.with_extension("previous"))?;
+   std::fs::rename(&self.path,previous_journal_path(&self.path))?;
    self.file=BufWriter::with_capacity(16384,OpenOptions::new().create_new(true).append(true).open(&self.path)?);
    self.size=0;
   }
   writeln!(self.file,"{stamp} {kind}")?;self.size+=record_len;Ok(())
  }
 }
-fn classify(buf:&[u8])->&'static str {
- if [b"GET ".as_slice(),b"POST ",b"HEAD ",b"OPTIONS "].iter().any(|p|buf.starts_with(p)) {"http"} else {"tcp"}
+// None means the bytes could still be the start of a supported HTTP method.
+fn classify(prefix: &[u8]) -> Option<&'static str> {
+    let methods = [
+        b"GET ".as_slice(), b"HEAD ", b"POST ", b"PUT ", b"DELETE ",
+        b"CONNECT ", b"OPTIONS ", b"TRACE ", b"PATCH ",
+    ];
+    if methods.iter().any(|method| prefix.starts_with(method)) {
+        Some("http")
+    } else if methods.iter().any(|method| method.starts_with(prefix)) {
+        None
+    } else {
+        Some("tcp")
+    }
 }
 fn main()->io::Result<()> {
  let addr=std::env::args().nth(1).unwrap_or_else(||"127.0.0.1:8089".into());
@@ -48,8 +61,21 @@ fn main()->io::Result<()> {
    let mut close=Instant::now()>=s.deadline || ready&(libc::POLLERR|libc::POLLNVAL)!=0;
    if !close && !s.responding && ready&libc::POLLIN!=0 {
     match s.stream.read(&mut buffer) {
-     Ok(0)=>close=true,
-     Ok(n)=>{let kind=classify(&buffer[..n]);journal.record(kind)?;if kind=="http"{s.responding=true}else{close=true}},
+     Ok(0) => {
+      close = true;
+     }
+     Ok(n) => {
+      let copied = n.min(METHOD_PREFIX_BYTES - s.prefix_len);
+      let end = s.prefix_len + copied;
+      s.method_prefix[s.prefix_len..end].copy_from_slice(&buffer[..copied]);
+      s.prefix_len = end;
+      if let Some(kind) = classify(&s.method_prefix[..end]) {
+       journal.record(kind)?;
+       s.prefix_len = 0;
+       s.responding = kind == "http";
+       close = !s.responding;
+      }
+     }
      Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{},
      Err(_)=>close=true
     }
@@ -62,13 +88,19 @@ fn main()->io::Result<()> {
     }
    }
    if ready&libc::POLLHUP!=0 {close=true}
-   if close {sessions.swap_remove(i);}
+   if close {
+    if s.prefix_len > 0
+    {
+     journal.record("tcp")?;
+    }
+    sessions.swap_remove(i);
+   }
   }
   if polls[0].revents&libc::POLLIN!=0 {
    for _ in 0..32 {
     if sessions.len()>=MAX{break}
     match listener.accept(){
-     Ok((stream,_))=>{stream.set_nonblocking(true)?;sessions.push(Session{stream,deadline:Instant::now()+Duration::from_secs(5),sent:0,responding:false});},
+     Ok((stream,_))=>{stream.set_nonblocking(true)?;sessions.push(Session{stream,deadline:Instant::now()+Duration::from_secs(5),sent:0,responding:false,method_prefix:[0; METHOD_PREFIX_BYTES],prefix_len:0});},
      Err(e) if e.kind()==io::ErrorKind::WouldBlock=>break,
      Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
      Err(e)=>return Err(e)
@@ -77,4 +109,17 @@ fn main()->io::Result<()> {
   }
  }
 }
-#[cfg(test)] mod tests {use super::*;#[test]fn classification(){assert_eq!(classify(b"GET / HTTP/1.1"),"http");assert_eq!(classify(b"\xff"),"tcp");assert_eq!(classify(b""),"tcp");}}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classification() {
+        assert_eq!(classify(b"GET / HT"), Some("http"));
+        assert_eq!(classify(b"OPTIONS "), Some("http"));
+        assert_eq!(classify(b"PATCH / "), Some("http"));
+        assert_eq!(classify(b"OPTI"), None);
+        assert_eq!(classify(b"OPTX"), Some("tcp"));
+        assert_eq!(classify(b"\xff"), Some("tcp"));
+    }
+}
