@@ -1,23 +1,26 @@
 //! Bounded defensive TCP/HTTP observation service. No credentials or payloads retained.
-use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},time::{Instant,Duration},fs::{File,OpenOptions},path::PathBuf};
+use std::{io::{self,Read,Write,BufWriter},net::{TcpListener,TcpStream},time::{Instant,Duration},fs::{File,OpenOptions},path::PathBuf};
 use std::os::fd::AsRawFd;
 const MAX:usize=128;
 const LIMIT:u64=8*1024*1024;
 const RESPONSE:&[u8]=b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 struct Session {stream:TcpStream, deadline:Instant, sent:usize, responding:bool}
-struct Journal {file:File,path:PathBuf,size:u64}
+struct Journal {file:BufWriter<File>,path:PathBuf,size:u64}
 impl Journal {
- fn open(path:PathBuf)->io::Result<Self>{let file=OpenOptions::new().create(true).append(true).open(&path)?;let size=file.metadata()?.len();Ok(Self{file,path,size})}
+ fn open(path:PathBuf)->io::Result<Self>{let file=OpenOptions::new().create(true).append(true).open(&path)?;let size=file.metadata()?.len();Ok(Self{file:BufWriter::with_capacity(16384,file),path,size})}
  fn record(&mut self,kind:&str)->io::Result<()> {
   let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-  let line=format!("{stamp} {kind}\n");
-  if self.size+line.len() as u64>LIMIT {
-   self.file.sync_data()?;
+  let len=if kind=="http"{5}else{4};
+  let digits=stamp.checked_ilog10().unwrap_or(0) as u64+1;
+  let record_len=digits+1+len;
+  if self.size+record_len>LIMIT {
+   self.file.flush()?;
+   self.file.get_ref().sync_data()?;
    std::fs::rename(&self.path,self.path.with_extension("previous"))?;
-   self.file=OpenOptions::new().create_new(true).append(true).open(&self.path)?;
+   self.file=BufWriter::with_capacity(16384,OpenOptions::new().create_new(true).append(true).open(&self.path)?);
    self.size=0;
   }
-  self.file.write_all(line.as_bytes())?;self.size+=line.len() as u64;Ok(())
+  writeln!(self.file,"{stamp} {kind}")?;self.size+=record_len;Ok(())
  }
 }
 fn classify(buf:&[u8])->&'static str {
@@ -32,6 +35,7 @@ fn main()->io::Result<()> {
  let mut polls:Vec<libc::pollfd>=Vec::with_capacity(MAX+1);
  let mut buffer=[0u8;1024];
  loop {
+  journal.file.flush()?;
   polls.clear();
   polls.push(libc::pollfd{fd:listener.as_raw_fd(),events:if sessions.len()<MAX {libc::POLLIN}else{0},revents:0});
   for s in &sessions {polls.push(libc::pollfd{fd:s.stream.as_raw_fd(),events:if s.responding{libc::POLLOUT}else{libc::POLLIN},revents:0});}
