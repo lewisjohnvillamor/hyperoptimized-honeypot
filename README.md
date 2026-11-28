@@ -42,3 +42,27 @@ CPU, RSS, and throughput still need to be measured on a dedicated test host.
 The observer and the `io_uring` sensor are separate experimental binaries.
 Full protocol simulation, a unified application backend, a live dashboard, and
 an epoll backend remain unimplemented.
+
+## Self-hosting and health
+
+The example systemd unit listens on loopback. For a decoy reachable across your
+network, run it in a disposable VM on an isolated subnet and explicitly bind
+to the intended interface. Allow inbound TCP only to the decoy port, keep
+administration on a private management network, and block new outbound
+connections from the decoy. Keep the service's unprivileged account and
+resource limits.
+
+The observer emits an `observer_health` line to stderr every five seconds,
+including while idle. Under systemd, read it with
+`journalctl -u observer.service`. Counters reset on restart. They report
+accepted connections, observations, sessions closed without reading any data,
+session deadlines, active sessions, and time spent waiting in poll at the
+session limit. A timeout may also count as a session closed without data.
+Connections dropped before the process accepts them are outside these counters.
+
+An `observer_journal_error` line identifies a journal failure and the process
+exits so systemd can restart it. Configure an external monitor to alert on
+those errors, restarts, and missing health lines. From a controlled host on
+the intended network, send a periodic benign HTTP request and verify that
+it produces a journal record and reaches the alert collector. Keep its
+source and schedule in deployment configuration.

@@ -13,6 +13,24 @@ jobs:
       - run: cargo test --locked
       - name: Local observer smoke tests
         run: python3 tests/observer_smoke.py
+      - name: Verify systemd deployment on loopback
+        run: |
+          sudo install -m 0755 target/release/observer /usr/local/bin/observer
+          sudo install -m 0644 deploy/observer.service /etc/systemd/system/observer.service
+          sudo systemctl daemon-reload
+          trap 'sudo journalctl -u observer.service --no-pager; sudo systemctl stop observer.service' EXIT
+          sudo systemctl start observer.service
+          code="$(curl --silent --show-error --retry 5 --retry-connrefused --max-time 2 \
+            --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8089/)"
+          test "$code" = 404
+          sudo grep -Eq '^[0-9]+ http$' /var/lib/sentinelpot/events.log
+          for attempt in $(seq 1 8); do
+            if sudo journalctl -u observer.service --no-pager -o cat | grep -E 'observer_health .*observed=1 '; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
       - name: Local io_uring smoke test
         run: |
           ./target/release/sentinelpot-uring 127.0.0.1:8088 > sensor.log 2>&1 &

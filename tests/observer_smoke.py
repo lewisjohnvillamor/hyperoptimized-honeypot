@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the observer and offline status command on loopback."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
@@ -18,7 +19,9 @@ def observer(log):
     with socket.socket() as listener:
         listener.bind((LOOPBACK, 0))
         address = listener.getsockname()
-    with subprocess.Popen(["target/release/observer", f"{LOOPBACK}:{address[1]}", str(log)]) as proc:
+    with log.with_suffix(".health").open("w") as health, subprocess.Popen(
+        ["target/release/observer", f"{LOOPBACK}:{address[1]}", str(log)], stderr=health
+    ) as proc:
         try:
             deadline = time.monotonic() + 5
             while proc.poll() is None and time.monotonic() < deadline:
@@ -85,13 +88,43 @@ def check_rotation(log, previous):
 
 
 def check_overload(root):
-    with observer(root / "overload.log") as address, ExitStack() as clients:
+    log = root / "overload.log"
+    with observer(log) as address, ExitStack() as clients:
         for _ in range(128):
             clients.enter_context(socket.create_connection(address, timeout=2))
         # Idle connections expire after five seconds and free slots for queued clients.
         started = time.monotonic()
         request_http(address, timeout=8)
         assert time.monotonic() - started >= 1, "request bypassed the session limit"
+
+        # Verify the observer recovers and records concurrent requests after saturation.
+        with ThreadPoolExecutor(max_workers=16) as workers:
+            list(workers.map(lambda _: request_http(address), range(256)))
+        assert len(log.read_bytes().splitlines()) == 257
+
+        deadline = time.monotonic() + 7
+        while True:
+            lines = log.with_suffix(".health").read_text().splitlines()
+            if lines and lines[-1].startswith("observer_health "):
+                counts = dict(field.split("=") for field in lines[-1].split()[1:])
+                if int(counts["observed"]) == 257:
+                    assert int(counts["timed_out"]) == 128, counts
+                    assert int(counts["closed_without_data"]) == 129, counts
+                    assert int(counts["capacity_ms"]) > 0, counts
+                    assert int(counts["accepted"]) == 386, counts
+                    break
+            assert time.monotonic() < deadline, lines
+            time.sleep(0.05)
+
+
+def check_journal_failure(root):
+    result = subprocess.run(
+        ["target/release/observer", f"{LOOPBACK}:0", str(root / "missing" / "events.log")],
+        capture_output=True, text=True, timeout=2,
+    )
+    assert result.returncode != 0
+    assert "observer_journal_error " in result.stderr, result.stderr
+
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -100,4 +133,5 @@ with tempfile.TemporaryDirectory() as directory:
     check_rotation(root / "rotation.log", root / "rotation.previous")
     check_rotation(root / "rotation-special.previous", root / "rotation-special.previous.previous")
     check_overload(root)
-    print("observer smoke tests passed (metadata, rotation, overload recovery)")
+    check_journal_failure(root)
+    print("observer smoke tests passed (metadata, rotation, overload, health, journal errors)")
