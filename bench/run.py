@@ -25,8 +25,16 @@ SCENARIOS = [
 ]
 
 def servers(tmp):
+    def observer(p):
+        # Default settings except the per-source record limit, which would otherwise
+        # suppress nearly every record when all load comes from 127.0.0.1.
+        d = pathlib.Path(tmp) / f"observer{p}"; d.mkdir()
+        if os.geteuid() == 0:  # the observer drops root and must still own its journal directory
+            os.chmod(tmp, 0o755); os.chown(d, 65534, 65534)
+        (d / "observer.conf").write_text(f"listen = 127.0.0.1:{p} http\njournal = {d}/events.log\nrate_limit_per_minute = 0\n")
+        return [str(ROOT / "target/release/observer"), "--config", str(d / "observer.conf")]
     s = {
-        "observer": lambda p: [str(ROOT / "target/release/observer"), f"127.0.0.1:{p}", f"{tmp}/observer.log"],
+        "observer": observer,
         "rust std threads": lambda p: [str(B / "baselines/rust_threads/target/release/rust_threads"), f"127.0.0.1:{p}", f"{tmp}/rt.log"],
         "go net/http": lambda p: [str(B / "baselines/go_nethttp/baseline-go"), f"127.0.0.1:{p}", f"{tmp}/go.log"],
         "python asyncio": lambda p: [sys.executable, str(B / "baselines/asyncio_server.py"), f"127.0.0.1:{p}", f"{tmp}/aio.log"],

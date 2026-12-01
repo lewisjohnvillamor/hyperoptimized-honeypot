@@ -1,11 +1,25 @@
 [package]
-name = "sentinelpot-uring"
-version = "0.1.0"
+name = "sentinelpot"
+version = "0.2.0"
 edition = "2021"
+description = "Lightweight low-interaction TCP/HTTP honeypot sensor"
+
+[features]
+# The default build depends on libc only. `uring` adds the experimental
+# connection-counting sensor and its io-uring dependency.
+uring = ["dep:io-uring"]
+
 [dependencies]
-io-uring = "0.7"
 libc = "0.2"
+io-uring = { version = "0.7", optional = true }
+
+[[bin]]
+name = "sentinelpot-uring"
+required-features = ["uring"]
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
 strip = true
+panic = "abort"
+overflow-checks = true

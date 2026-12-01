@@ -1,68 +1,203 @@
 #!/usr/bin/env python3
-"""Loopback-only integration test."""
+"""Loopback-only integration tests for the observer and observer-status binaries.
+
+    cargo build --release --bins && python3 tests/observer_smoke.py
+"""
+import contextlib
+import json
+import os
 import pathlib
 import resource
 import socket
+import stat
 import subprocess
 import tempfile
 import time
+
+BIN = pathlib.Path(os.environ.get("OBSERVER_BIN_DIR", "target/release"))
+OBSERVER, STATUS = str(BIN / "observer"), str(BIN / "status")
 
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
 want = 16384 if hard == resource.RLIM_INFINITY else min(16384, hard)
 resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, want), hard))
 
-with tempfile.TemporaryDirectory() as d:
-    log = pathlib.Path(d) / "events.log"
+
+def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    proc = subprocess.Popen(["target/release/observer", f"127.0.0.1:{port}", str(log)])
+        return s.getsockname()[1]
+
+
+@contextlib.contextmanager
+def observer(directory, settings, personas=("http",), writable=True):
+    """Run an observer with one loopback listener per persona; yields (ports, journal, process)."""
+    directory = pathlib.Path(directory)
+    if os.geteuid() == 0 and writable:
+        # Started as root the observer drops to an unprivileged identity, which must own the journal directory.
+        uid, gid = map(int, settings.get("run_as", "65534:65534").split(":"))
+        os.chown(directory, uid, gid)
+        os.chmod(directory, 0o755)
+    ports = [free_port() for _ in personas]
+    journal = directory / "events.log"
+    lines = [f"listen = 127.0.0.1:{port} {persona}" for port, persona in zip(ports, personas)]
+    lines += [f"journal = {journal}"] + [f"{k} = {v}" for k, v in settings.items()]
+    conf = directory / "observer.conf"
+    conf.write_text("\n".join(lines) + "\n")
+    proc = subprocess.Popen([OBSERVER, "--config", str(conf)], stderr=subprocess.PIPE, text=True)
     try:
         for _ in range(50):
             if proc.poll() is not None:
-                raise RuntimeError("observer exited")
+                raise RuntimeError("observer exited: " + proc.stderr.read())
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=.2):
-                    pass
+                # Probe with a real request so no stray `silent` record is left behind.
+                with socket.create_connection(("127.0.0.1", ports[0]), timeout=.2) as s:
+                    s.sendall(b"probe")
                 break
             except OSError:
                 time.sleep(.1)
         else:
             raise RuntimeError("observer not ready")
-        with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-            s.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            assert s.recv(1024).startswith(b"HTTP/1.1 404")
-        with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-            s.sendall(b"test")
-            assert s.recv(1024) == b""
-        # A request larger than one read must still get its answer, not a reset.
-        with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-            s.sendall(b"POST /upload HTTP/1.1\r\nHost: localhost\r\nX-Pad: " + b"a" * 8000 + b"\r\n\r\n")
-            assert s.recv(1024).startswith(b"HTTP/1.1 404")
-        # Silent connections beyond the session bound must not blind the observer.
-        idle = []
-        try:
-            for _ in range(5000):
-                idle.append(socket.create_connection(("127.0.0.1", port), timeout=2))
-            started = time.monotonic()
-            with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-                s.sendall(b"GET /flooded HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                assert s.recv(1024).startswith(b"HTTP/1.1 404")
-            assert time.monotonic() - started < 1, "observer stalled behind idle connections"
-        finally:
-            for c in idle:
-                c.close()
-        # A silent connection is dropped at the five-second deadline.
-        with socket.create_connection(("127.0.0.1", port), timeout=8) as s:
-            started = time.monotonic()
-            assert s.recv(1024) == b""
-            assert 4 < time.monotonic() - started < 7
-        records = log.read_text().splitlines()
-        assert any(x.endswith(" http") for x in records)
-        assert any(x.endswith(" tcp") for x in records)
-        assert all(len(x.split()) == 2 and x.split()[0].isdigit() and x.split()[1] in ("http", "tcp") for x in records)
-        assert sum(x.endswith(" http") for x in records) == 3
-        print("observer smoke test passed")
+        yield ports, journal, proc
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+        proc.stderr.close()
+
+
+def exchange(port, payload, read=True):
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+        s.sendall(payload)
+        return s.recv(1024) if read else b""
+
+
+def records(journal):
+    """Journal lines as field lists, without the readiness probe."""
+    time.sleep(.2)
+    rows = [line.split("\t") for line in journal.read_text().splitlines()]
+    assert all(len(r) == 8 for r in rows), rows
+    return [r for r in rows if r[4] != "tcp" or r[5] != "5"]
+
+
+def test_configuration_errors_are_reported(tmp):
+    conf = pathlib.Path(tmp) / "bad.conf"
+    conf.write_text("listen = 127.0.0.1:1 http\ncolour = blue\n")
+    bad = subprocess.run([OBSERVER, "--check", "--config", str(conf)], capture_output=True, text=True)
+    assert bad.returncode != 0 and "line 2" in bad.stderr and "colour" in bad.stderr, bad.stderr
+    conf.write_text("listen = 127.0.0.1:1 ssh\ncapture = none\n")
+    good = subprocess.run([OBSERVER, "--check", "--config", str(conf)], capture_output=True, text=True)
+    assert good.returncode == 0 and "listen = 127.0.0.1:1 ssh" in good.stdout and "capture = none" in good.stdout
+    assert subprocess.run([OBSERVER, "--help"], capture_output=True).returncode == 0
+
+
+def test_protocols_and_journal(tmp):
+    with observer(tmp, {"rate_limit_per_minute": 0, "timeout_seconds": 2}, ("http", "ssh", "telnet")) as (ports, journal, _):
+        web, ssh, telnet = ports
+        request = b"GET /admin?x=1 HTTP/1.1\r\nHost: localhost\r\nUser-Agent: smoke/1.0\r\nAuthorization: Basic c2VjcmV0\r\n\r\n"
+        assert exchange(web, request).startswith(b"HTTP/1.1 404")
+        # Bytes that would forge a second record or drive a terminal must be neutralised.
+        assert exchange(web, b"GET /a\tb\x1b[2J HTTP/1.1\r\nUser-Agent: evil\\\x00\r\n\r\n").startswith(b"HTTP/1.1 404")
+        # A request larger than one read must still get its answer, not a reset.
+        assert exchange(web, b"POST /upload HTTP/1.1\r\nX-Pad: " + b"a" * 8000 + b"\r\n\r\n").startswith(b"HTTP/1.1 404")
+        assert exchange(web, b"\x16\x03\x01\x00\x05hello") == b""
+        assert exchange(web, b"*1\r\n$4\r\nINFO\r\n") == b""
+        with socket.create_connection(("127.0.0.1", ssh), timeout=3) as s:
+            assert s.recv(256).startswith(b"SSH-2.0-OpenSSH")
+            s.sendall(b"SSH-2.0-libssh_0.9.6\r\n")
+            assert s.recv(256) == b""
+        with socket.create_connection(("127.0.0.1", telnet), timeout=3) as s:
+            assert b"login: " in s.recv(256)
+            s.sendall(b"root\r\n")
+        # A silent connection is dropped at the deadline and still journaled.
+        with socket.create_connection(("127.0.0.1", web), timeout=5) as s:
+            started = time.monotonic()
+            assert s.recv(16) == b""
+            assert 1.5 < time.monotonic() - started < 4
+
+        rows = records(journal)
+        text = journal.read_text()
+        assert "c2VjcmV0" not in text and "\x1b" not in text and "root" not in text
+        assert [r[4] for r in rows] == ["http", "http", "http", "tls", "tcp", "ssh", "tcp", "silent"], rows
+        assert all(r[1] == "127.0.0.1" and r[0].isdigit() and 0 < int(r[2]) < 65536 for r in rows)
+        assert rows[0][3] == str(web) and rows[0][6] == "GET /admin?x=1 HTTP/1.1" and rows[0][7] == "smoke/1.0"
+        assert rows[1][6] == "GET /a\\x09b\\x1b[2J HTTP/1.1" and rows[1][7] == "evil\\x5c\\x00"
+        assert rows[3][6] == "-" and rows[4][6] == "-", "summary capture must not keep unknown payloads"
+        assert rows[5][3] == str(ssh) and rows[5][6] == "SSH-2.0-libssh_0.9.6"
+        assert rows[7][5] == "0"
+        assert stat.S_IMODE(journal.stat().st_mode) & 0o027 == 0, "journal must not be world-readable"
+
+        summary = json.loads(subprocess.run([STATUS, "--json", str(journal)], capture_output=True, text=True, check=True).stdout)
+        assert summary["invalid"] == 0 and summary["kinds"]["http"] == 3 and summary["kinds"]["silent"] == 1
+        assert summary["top_sources"][0]["value"] == "127.0.0.1"
+        assert "GET /admin?x=1 HTTP/1.1" in subprocess.run([STATUS, str(journal)], capture_output=True, text=True, check=True).stdout
+
+
+def test_prefix_capture(tmp):
+    with observer(tmp, {"rate_limit_per_minute": 0, "capture": "prefix"}) as (ports, journal, _):
+        exchange(ports[0], b"*1\r\n$4\r\nINFO\r\n")
+        assert records(journal)[0][6] == "*1\\x0d\\x0a$4\\x0d\\x0aINFO\\x0d\\x0a"
+
+
+def test_idle_flood_does_not_blind(tmp):
+    with observer(tmp, {"rate_limit_per_minute": 0, "max_sessions": 1024}) as (ports, _, proc):
+        idle = []
+        try:
+            for _ in range(5000):
+                idle.append(socket.create_connection(("127.0.0.1", ports[0]), timeout=2))
+            started = time.monotonic()
+            assert exchange(ports[0], b"GET /flooded HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404")
+            assert time.monotonic() - started < 1, "observer stalled behind idle connections"
+            assert len(os.listdir(f"/proc/{proc.pid}/fd")) < 1100, "session bound exceeded"
+        finally:
+            for c in idle:
+                c.close()
+
+
+def test_rate_limit_protects_journal(tmp):
+    with observer(tmp, {"rate_limit_per_minute": 5}) as (ports, journal, _):
+        for _ in range(40):
+            assert exchange(ports[0], b"GET / HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404"), "limited sources are still answered"
+        kinds = [line.split("\t")[4] for line in journal.read_text().splitlines()]
+        # Usually one window; a minute boundary mid-test can start a second.
+        assert kinds.count("ratelimited") in (1, 2) and len(kinds) <= 12, kinds
+
+
+def test_rotation_bounds_disk_use(tmp):
+    with observer(tmp, {"rate_limit_per_minute": 0, "journal_max_bytes": 4096}) as (ports, journal, _):
+        for _ in range(300):
+            exchange(ports[0], b"GET /rotate HTTP/1.1\r\n\r\n")
+        time.sleep(.2)
+        previous = journal.with_suffix(".previous")
+        assert 0 < journal.stat().st_size <= 4096 and 0 < previous.stat().st_size <= 4096
+        summary = json.loads(subprocess.run([STATUS, "--json", str(journal)], capture_output=True, text=True, check=True).stdout)
+        assert summary["invalid"] == 0 and summary["records"] > 40
+
+
+def test_root_is_dropped(tmp):
+    if os.geteuid() != 0:
+        print("  (skipped: not root)")
+        return
+    tmp = pathlib.Path(tmp)
+    os.chmod(tmp, 0o755)
+    owned, locked = tmp / "owned", tmp / "locked"
+    owned.mkdir(); locked.mkdir()
+    with observer(owned, {"run_as": "4242:4243"}) as (ports, journal, proc):
+        fields = dict(l.split(":\t", 1) for l in pathlib.Path(f"/proc/{proc.pid}/status").read_text().splitlines() if ":\t" in l)
+        assert set(fields["Uid"].split()) == {"4242"} and set(fields["Gid"].split()) == {"4243"}, fields["Uid"]
+        assert fields["Groups"].strip() == "" and fields["NoNewPrivs"].strip() == "1"
+        assert exchange(ports[0], b"GET / HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404")
+        assert journal.stat().st_uid == 4242
+    # A journal directory the service identity cannot write must fail at startup, not later.
+    try:
+        with observer(locked, {}, writable=False):
+            raise AssertionError("observer started with an unwritable journal")
+    except RuntimeError as error:
+        assert "cannot open journal" in str(error), error
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for test in tests:
+        print(test.__name__, flush=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            test(tmp)
+    print(f"observer smoke tests passed ({len(tests)})")

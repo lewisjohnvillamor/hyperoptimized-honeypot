@@ -16,7 +16,7 @@ func main() {
 	}
 	srv := &http.Server{Addr: os.Args[1], ReadTimeout: 5 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprintf(f, "%d http\n", time.Now().Unix())
+			fmt.Fprintf(f, "%d\t%s\thttp\t%q\t%q\n", time.Now().Unix(), r.RemoteAddr, r.Method+" "+r.RequestURI, r.UserAgent())
 			w.Header().Set("Connection", "close")
 			w.WriteHeader(404)
 		})}

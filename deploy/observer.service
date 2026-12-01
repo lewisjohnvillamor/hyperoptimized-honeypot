@@ -1,21 +1,58 @@
 [Unit]
-Description=Bounded defensive network observer
-After=network.target
+Description=sentinelpot observer (low-interaction honeypot sensor)
+Documentation=https://github.com/lewisjohnvillamor/hyperoptimized-honeypot
+After=network-online.target
+Wants=network-online.target
+
 [Service]
+ExecStart=/usr/local/bin/observer --config /etc/sentinelpot/observer.conf
+Restart=on-failure
+RestartSec=2
+
+# Identity: a throwaway unprivileged user that owns only /var/lib/sentinelpot.
 DynamicUser=yes
 StateDirectory=sentinelpot
-ExecStart=/usr/local/bin/observer 127.0.0.1:8089 /var/lib/sentinelpot/events.log
-Restart=on-failure
+StateDirectoryMode=0750
+UMask=0027
+
+# The single privilege kept: binding ports below 1024.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
+
+# Filesystem and kernel surface.
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-CapabilityBoundingSet=
-MemoryMax=128M
-TasksMax=16
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+
+# Network: IP sockets only, and no outbound connections at all. The observer
+# never calls connect(), so a compromised process cannot be used to attack others.
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged connect
+SystemCallErrorNumber=EPERM
+
+# Resources.
+MemoryMax=64M
+TasksMax=4
 LimitNOFILE=8192
-UMask=0077
+CPUQuota=100%
+
 [Install]
 WantedBy=multi-user.target

@@ -13,7 +13,9 @@ fn main() -> std::io::Result<()> {
                 if n == 0 { return; }
                 let http = [b"GET ".as_slice(), b"POST ", b"HEAD ", b"OPTIONS "].iter().any(|p| b[..n].starts_with(p));
                 let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                writeln!(log.lock().unwrap(), "{t} {}", if http { "http" } else { "tcp" }).ok();
+                let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                let line = if http { b[..n].split(|&c| c == b'\r').next().unwrap_or(b"") } else { b"-" };
+                writeln!(log.lock().unwrap(), "{t}\t{peer}\t{}\t{n}\t{:?}", if http { "http" } else { "tcp" }, String::from_utf8_lossy(line)).ok();
                 if http { s.write_all(RESPONSE).ok(); }
             }
         });

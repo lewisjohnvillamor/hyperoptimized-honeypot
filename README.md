@@ -1,56 +1,244 @@
-# Hyperoptimized Honeypot
+# sentinelpot
 
-Experimental defensive network observation project. Not a production-ready honeypot.
+A small, low-interaction honeypot sensor for Linux. It listens on the ports you choose, pretends just enough to make scanners and bots reveal themselves, and writes one line per connection to a size-bounded journal.
 
-## Build
+- **One static binary, one dependency.** About 470 KB, built from this repository plus the `libc` crate. No runtime, no database, no interpreter.
+- **Fixed footprint.** About 2.5 MB of memory and at most 16 MB of disk with default settings, whatever the traffic.
+- **Cannot be blinded or filled up.** Thousands of idle connections do not stop it observing new ones, and one noisy source cannot push everyone else out of the journal.
+- **Contained.** Drops root before reading from the network, never opens outbound connections, never executes or stores what it receives beyond a short escaped summary.
+
+It records *who connected, to which port, and what they opened with*. It does not emulate a shell or a login, so it will not capture what an attacker does after "logging in". If you need that, use a high-interaction honeypot such as Cowrie.
+
+## Try it in one minute
+
 ```sh
 cargo build --release
-cargo test
+./target/release/observer 127.0.0.1:8089 ./events.log &
+curl -i http://127.0.0.1:8089/wp-login.php
+./target/release/status ./events.log
 ```
 
-## Local testing
+```text
+records   1   distinct sources 1   unparseable lines 0
+period    2026-12-01 19:14:34Z .. 2026-12-01 19:14:34Z (0.0 h)
+
+by kind
+         1  http
+
+by local port
+         1  8089
+
+top sources
+         1  127.0.0.1
+
+top HTTP requests
+         1  GET /wp-login.php HTTP/1.1
+
+top user agents
+         1  curl/8.5.0
+```
+
+Run this as an ordinary user. Started as root, the observer switches to an unprivileged identity that cannot write to your working directory, and says so.
+
+## Install on a server
+
+Needs Linux with systemd. On the server, with a Rust toolchain:
+
 ```sh
-./target/release/observer 127.0.0.1:8089 ./events.log
-curl -i http://127.0.0.1:8089/
+git clone https://github.com/lewisjohnvillamor/hyperoptimized-honeypot
+cd hyperoptimized-honeypot
+sudo ./install.sh --start
 ```
 
-The observer is a single-threaded epoll loop with fixed memory: a 4,096-entry session table (clamped to the descriptor limit), one shared scratch buffer, five-second deadlines and a two-file rotating metadata journal. Nothing is allocated per connection. When the table is full the oldest session is evicted, so silent connections cannot stop new ones from being observed. It does not retain credentials or payloads, and does not execute requests. The separate sentinelpot-uring binary is an experimental connection-counting sensor, not an application protocol engine.
+The server does not need Rust. Build a static binary anywhere and copy three things:
 
-The systemd example binds to loopback intentionally. Before any public deployment, review isolation, outbound firewall policy, resource limits, privacy requirements and hosting terms. Do not deploy alongside production workloads.
-
-## Benchmark
 ```sh
-(cd bench/loadgen && cargo build --release)
-(cd bench/baselines/rust_threads && cargo build --release)
-(cd bench/baselines/go_nethttp && go build -o baseline-go .)
-python3 bench/run.py            # OPENCANARY_VENV=/path/to/venv adds OpenCanary
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl --bin observer --bin status
+cp target/x86_64-unknown-linux-musl/release/observer ./observer
+cp target/x86_64-unknown-linux-musl/release/status ./observer-status
+tar czf sentinelpot.tgz observer observer-status install.sh deploy
+# on the server:
+tar xzf sentinelpot.tgz && sudo ./install.sh --start
 ```
 
-One short-lived connection per request, loopback, 4 vCPUs shared between client and server, 5 s per cell. Each baseline does the same job (read, classify, append a journal line, answer 404, close) with its stock tooling.
+`install.sh` installs `/usr/local/bin/observer`, `/usr/local/bin/observer-status`, `/etc/sentinelpot/observer.conf` (never overwritten once it exists) and the systemd unit. **A fresh install listens on `127.0.0.1:8089` only**, so nothing is exposed until you edit the configuration.
+
+`sudo ./install.sh --uninstall` removes the binaries and the unit and keeps your configuration and journal.
+
+## Configure
+
+Edit `/etc/sentinelpot/observer.conf`, then:
+
+```sh
+observer --check --config /etc/sentinelpot/observer.conf   # validate and print the effective settings
+sudo systemctl restart observer
+```
+
+A typical internet-facing sensor:
+
+```ini
+listen = 0.0.0.0:22 ssh        # move your real sshd to another port first
+listen = 0.0.0.0:23 telnet
+listen = 0.0.0.0:80 http
+listen = 0.0.0.0:8080 http
+journal = /var/lib/sentinelpot/events.log
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `listen = ADDR:PORT [persona]` | `127.0.0.1:8089 http` | Repeat for each port, up to 64. Addresses are numeric; use `[::]:PORT` for IPv6. |
+| `journal` | `events.log` | Journal path. A `.previous` file is kept beside it. |
+| `journal_max_bytes` | `8M` | Size at which the journal rotates. Disk use is at most twice this. |
+| `max_sessions` | `4096` | Connections tracked at once. When full, the oldest is dropped. |
+| `timeout_seconds` | `5` | How long a connection may stay open. |
+| `capture` | `summary` | `none`, `summary` or `prefix`; see below. |
+| `rate_limit_per_minute` | `120` | Journal records per source address per minute. `0` disables. |
+| `run_as = UID:GID` | `65534:65534` | Identity to switch to when started as root outside systemd. |
+
+Unknown settings and malformed values are errors with a line number; the observer refuses to start rather than guess.
+
+**Personas** decide what a port says first:
+
+| Persona | Behaviour |
+|---|---|
+| `http` | Answers any HTTP request with an empty `404`. |
+| `ssh` | Sends an OpenSSH banner, so clients reply with their identification string. |
+| `telnet` | Sends a `login:` prompt. |
+| `raw` | Sends nothing unprompted; still answers HTTP. |
+
+Every persona closes the connection after the first thing the client sends.
+
+**Capture levels** decide what is kept besides addresses, ports, kind and byte count:
+
+| Level | Keeps |
+|---|---|
+| `none` | Nothing else. |
+| `summary` | HTTP request line (256 bytes) and User-Agent (160 bytes); SSH identification string. Other headers, including `Authorization` and cookies, and all request bodies are never kept. |
+| `prefix` | Also the first 64 bytes of anything else. On a telnet port this is usually the username or password a bot typed. |
+
+## Read the results
+
+```sh
+sudo observer-status /var/lib/sentinelpot/events.log          # human summary
+sudo observer-status --json --top 50 /var/lib/sentinelpot/events.log
+journalctl -u observer                                        # startup and error messages
+python3 tools/report.py /var/lib/sentinelpot/events.log report.html
+```
+
+The journal is plain text, one record per line, eight tab-separated fields:
+
+```text
+unix_seconds  source_ip  source_port  local_port  kind  bytes  detail  user_agent
+1796152474    203.0.113.9  56012  80  http    123  GET /wp-login.php HTTP/1.1  Mozilla/5.0
+1796152474    203.0.113.9  34050  22  ssh     12   SSH-2.0-Go                  -
+1796152475    198.51.100.4 56048  80  silent  0    -                           -
+```
+
+| Kind | Meaning |
+|---|---|
+| `http`, `ssh`, `tls` | The first bytes looked like that protocol. |
+| `tcp` | The client sent something else. |
+| `silent` | The client connected and sent nothing (a port scan or banner grab). |
+| `ratelimited` | This source used up its per-minute budget; written once, then nothing until the next minute. |
+
+`detail` and `user_agent` are attacker-controlled. Every byte outside printable ASCII, and the backslash, is written as `\xNN`, so a record cannot contain a tab, a newline or a terminal escape sequence. That makes the file safe to `cut`, `awk`, `grep` and `tail`:
+
+```sh
+cut -f2 events.log | sort | uniq -c | sort -rn | head      # busiest sources
+awk -F'\t' '$5=="http"{print $7}' events.log | sort | uniq -c | sort -rn | head
+```
+
+## What to expect
+
+**Footprint**, with default settings:
+
+| Resource | Expectation |
+|---|---|
+| Memory | About 2.5 MB resident, constant. The unit caps it at 64 MB. |
+| Disk | At most 16 MB (two 8 MB files). A record is typically under 120 bytes and never more than about 1.8 KB. |
+| CPU | 10 to 17 µs per connection in the measurements below. An internet-facing sensor seeing a few connections per second uses effectively none. |
+| Descriptors | `max_sessions` plus about 16. The unit allows 8,192. |
+| Threads | One. |
+
+**Throughput**, measured on loopback with 4 vCPUs shared between the load generator and the server, one short-lived connection per request, 5 s per cell. Each baseline does the same job (read, classify, log the source and request line, answer 404, close) with its stock tooling.
 
 | 128 concurrent HTTP clients | req/s | p99 ms | server CPU µs/req | peak RSS MB |
 |---|--:|--:|--:|--:|
-| observer | 67,318 | 3.3 | 14.4 | 2.1 |
-| Go net/http | 40,308 | 9.9 | 48.5 | 15.8 |
-| Rust std, thread per connection | 12,110 | 15.2 | 169.7 | 2.8 |
-| Python asyncio | 11,845 | 17.3 | 83.1 | 20.7 |
-| OpenCanary 0.9 HTTP module | 6,914 | 23.5 | 139.2 | 66.1 |
+| **observer** | 59,300 | 3.4 | 16.2 | 2.5 |
+| Go `net/http` | 47,528 | 8.5 | 42.2 | 16.2 |
+| Rust std, thread per connection | 12,509 | 14.5 | 167.9 | 2.7 |
+| Python asyncio | 12,148 | 15.6 | 81.4 | 20.7 |
+| OpenCanary 0.9 HTTP module | 6,893 | 25.4 | 140.5 | 64.0 |
 
 | 64 HTTP clients while idle connections are held open | 1,000 idle: req/s | 8,000 idle: req/s | 8,000 idle: peak RSS MB |
 |---|--:|--:|--:|
-| observer | 68,250 | 42,692 | 2.3 |
-| Go net/http | 46,779 | 45,083 | 210.1 |
-| Rust std, thread per connection | 10,883 | 11,193 | 13.4 |
-| Python asyncio | 12,449 | 10,874 | 77.2 |
-| OpenCanary 0.9 HTTP module | 5,667 | 5,740 | 79.5 |
+| **observer** | 71,660 | 31,700 | 2.7 |
+| Go `net/http` | 50,022 | 45,576 | 216.6 |
+| Rust std, thread per connection | 10,343 | 10,833 | 12.0 |
+| Python asyncio | 12,134 | 10,573 | 77.5 |
+| OpenCanary 0.9 HTTP module | 5,825 | 5,946 | 77.7 |
 
 How to read this:
-- These are loopback numbers with the load generator competing for the same cores. They rank the servers; they are not capacity figures for a real host. CPU per request is the column that transfers best.
-- 8,000 idle connections exceed the session table, so the observer keeps evicting and the client keeps reconnecting. Its throughput drops below Go's there; Go holds every connection instead and pays for it in memory.
-- OpenCanary logs far more per request (addresses, headers, credentials) than the observer's two-field record. The comparison shows cost per connection, not equivalent functionality.
-- Under load the observer makes four syscalls per connection (accept4, recv, send, close) and spends about 98% of its CPU inside the kernel's TCP stack. Syscall entry is roughly 2% of the per-request cost, so an io_uring backend would not change these numbers materially and is not planned.
+
+- These are loopback numbers with the load generator competing for the same cores. They rank the servers; they are not capacity figures for your host. Nothing here has been measured on a real network interface. CPU per request is the column that transfers best.
+- 8,000 idle connections exceed the 4,096-session table, so the observer keeps evicting, journaling each eviction, while the client keeps reconnecting. Its throughput falls below Go's there. Go holds every connection instead and uses 80 times the memory. Raise `max_sessions` if you prefer that trade.
+- OpenCanary logs more per request and emulates more services. The comparison shows cost per connection, not equivalent features.
+- Under load the observer makes four system calls per connection (`accept4`, `recv`, `send`, `close`) and spends about 98% of its CPU inside the kernel's TCP stack. System-call entry is about 2% of the cost, so an io_uring version would not be measurably faster and is not planned.
+
+Reproduce with `python3 bench/run.py`; see [bench/README.md](bench/README.md).
+
+## Security model
+
+What the observer does to protect the host it runs on:
+
+| Risk | Mitigation |
+|---|---|
+| Memory-safety bug reachable from the network | Written in Rust. The `unsafe` blocks are direct system calls on buffers the process owns. Input is only ever compared against fixed prefixes and copied, escaped, into the journal. |
+| Compromised process used to attack others | The process never calls `connect()`. The systemd unit removes that system call entirely, along with every privileged one. |
+| Running as root | With systemd: a throwaway `DynamicUser` holding only the capability to bind low ports. Without systemd: binds, then permanently switches to `run_as` and sets `no_new_privs` before reading any network data. |
+| Filesystem access | The unit makes the whole filesystem read-only except `/var/lib/sentinelpot`, hides `/home`, `/proc` entries of other processes and devices. `systemd-analyze security` rates it 1.5 ("OK"). |
+| Memory or descriptor exhaustion | All memory is allocated at startup. Sessions are capped; the oldest is evicted when full. |
+| Disk exhaustion | The journal is two files of bounded size. A full disk makes the observer report the error and keep running. |
+| One source flooding the journal to erase evidence | Per-source record budget per minute. |
+| Log injection, terminal escapes, HTML injection in reports | Journal fields are escaped to printable ASCII; `tools/report.py` HTML-escapes every value. |
+| Journal exposure | Created with mode `0640`, never written through a symlink. |
+| Supply chain | One direct dependency (`libc`), pinned by `Cargo.lock`. |
+
+### Before exposing it to the internet
+
+1. **Use a dedicated machine or VM.** Never run a honeypot next to production workloads or data.
+2. **Check your hosting terms.** Some providers restrict honeypots.
+3. **Free the ports you want.** To take port 22, move the real `sshd` first and confirm you can still log in.
+4. **Keep the firewall default-deny for everything you did not list**, and restrict your own management access by source address.
+5. **Decide what you are allowed to keep.** Source addresses are personal data in many jurisdictions. Use `capture = none` if in doubt, and avoid `prefix` unless you intend to keep typed credentials.
+6. **Keep the host patched.** The observer's hardening does not protect the rest of the machine.
+
+### Without systemd
+
+```sh
+sudo install -d -o 65534 -g 65534 -m 0750 /var/lib/sentinelpot
+sudo observer --config /etc/sentinelpot/observer.conf
+```
+
+Started as root, the observer binds its ports, switches to `run_as` (default `65534:65534`) and only then opens the journal, so the journal directory must be writable by that identity. The system-call and filesystem restrictions in the table above come from the systemd unit and do not apply here; run it in a container or VM instead.
+
+## Development
+
+```sh
+cargo test --release                 # unit tests
+python3 tests/observer_smoke.py      # integration tests against target/release
+```
+
+The integration tests cover each persona, journal escaping, capture levels, an idle-connection flood, rate limiting, rotation, configuration errors and, when run as root, the privilege drop.
+
+`cargo build --release --features uring` also builds `sentinelpot-uring`, an experimental io_uring sensor that only counts connections. It is not installed and is the only code that uses the optional `io-uring` crate.
 
 ## Known limits
-- One thread. Not measured on a real NIC, under real scan traffic, or on a dedicated VPS.
-- The journal records only a timestamp and `http`/`tcp`. Connections that never send a byte are dropped at the deadline without a record, and no peer address is kept.
-- Full protocol simulation and a dashboard remain unimplemented.
+
+- Linux only, one thread, one process.
+- Low interaction: one exchange per connection. No TLS handshake, shell, or login emulation.
+- A request that arrives split across packets is classified from its first packet only.
+- The per-source budget is best-effort: it uses a fixed 4,096-entry table, so two sources that share an entry reset each other's count.
+- The journal has no built-in shipping. Tail the file with your log agent if you want it elsewhere.
+- Throughput has been measured only on loopback. The systemd unit has been verified with `systemd-analyze`, not yet exercised on a running host.

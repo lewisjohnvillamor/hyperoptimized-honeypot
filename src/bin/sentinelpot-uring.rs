@@ -40,12 +40,14 @@ fn run(l:&TcpListener,mut multi:bool)->io::Result<()> {
                     // SAFETY: successful accept transfers ownership of descriptor.
                     drop(unsafe{OwnedFd::from_raw_fd(n)});
                     total=total.saturating_add(1);
-                    reaccept=!cqueue::more(c.flags());
+                    reaccept=reaccept||!cqueue::more(c.flags());
                 },
                 ACCEPT if multi && n == -libc::EINVAL && !cqueue::more(c.flags())=>{
                     multi=false; reaccept=true; eprintln!("using single-shot");
                 },
                 TICK if n == -libc::ETIME=>retick=true,
+                // A failed accept (peer already gone, descriptors exhausted) must not stop the sensor.
+                ACCEPT=>reaccept=reaccept||!cqueue::more(c.flags()),
                 _=>failure=Some(io::Error::from_raw_os_error(-n)),
             }
         }

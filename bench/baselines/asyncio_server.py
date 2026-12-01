@@ -8,7 +8,9 @@ async def handle(r, w):
         data = await asyncio.wait_for(r.read(1024), 5)
         if data:
             http = data.startswith(METHODS)
-            log.write(f"{int(time.time())} {'http' if http else 'tcp'}\n")
+            ip, port = w.get_extra_info("peername")[:2]
+            line = data.split(b"\r\n", 1)[0][:256] if http else b"-"
+            log.write(f"{int(time.time())}\t{ip}\t{port}\t{'http' if http else 'tcp'}\t{len(data)}\t{line!r}\n")
             if http:
                 w.write(RESP)
                 await w.drain()
