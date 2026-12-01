@@ -42,6 +42,8 @@ Run this as an ordinary user. Started as root, the observer switches to an unpri
 
 ## Install on a server
 
+New to this? Follow the step-by-step [walkthrough](docs/WALKTHROUGH.md), which goes from a fresh VPS to reading your first results.
+
 Needs Linux with systemd. On the server, with a Rust toolchain:
 
 ```sh

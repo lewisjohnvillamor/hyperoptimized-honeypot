@@ -6,8 +6,9 @@
 #   sudo ./install.sh --uninstall  remove everything except the journal
 #
 # Uses a prebuilt ./observer and ./observer-status next to this script when
-# present (copy those three files to a server that has no Rust toolchain);
-# otherwise builds with cargo. Set DESTDIR to stage into a directory.
+# present (for servers without a Rust toolchain); otherwise builds with cargo,
+# or uses an existing target/release build when cargo is not on the path, as
+# under sudo. Set DESTDIR to stage into a directory.
 set -eu
 cd "$(dirname "$0")"
 
@@ -32,10 +33,16 @@ esac
 
 if [ -x ./observer ] && [ -x ./observer-status ]; then
     observer=./observer status=./observer-status
-else
-    command -v cargo >/dev/null || { echo "cargo not found: install Rust, or copy prebuilt observer and observer-status next to this script" >&2; exit 1; }
+elif command -v cargo >/dev/null; then
     cargo build --release --locked --bin observer --bin status
     observer=target/release/observer status=target/release/status
+elif [ -x target/release/observer ] && [ -x target/release/status ]; then
+    # Typical under sudo: built as an ordinary user, and root has no cargo on its path.
+    observer=target/release/observer status=target/release/status
+else
+    echo "nothing to install: run 'cargo build --release --locked --bin observer --bin status' first," >&2
+    echo "or copy prebuilt observer and observer-status next to this script" >&2
+    exit 1
 fi
 
 install -d -m 0755 "$BIN" "$ETC" "$(dirname "$UNIT")"
