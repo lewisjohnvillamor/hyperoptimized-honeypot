@@ -15,7 +15,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 MemoryMax=128M
 TasksMax=16
-LimitNOFILE=512
+LimitNOFILE=8192
 UMask=0077
 [Install]
 WantedBy=multi-user.target
