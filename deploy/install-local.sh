@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 cargo build --release --bins
 cargo test
 python3 tests/observer_smoke.py
+python3 tests/observer_stress.py
 install -d -m 0755 "${DESTDIR:-}/usr/local/bin"
 install -m 0755 target/release/observer "${DESTDIR:-}/usr/local/bin/observer"
 install -m 0755 target/release/status "${DESTDIR:-}/usr/local/bin/observer-status"

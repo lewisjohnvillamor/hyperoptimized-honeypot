@@ -33,9 +33,9 @@ fn main()->io::Result<()> {
  let mut journal=Journal::open(path.into())?;
  let mut sessions:Vec<Session>=Vec::with_capacity(MAX);
  let mut polls:Vec<libc::pollfd>=Vec::with_capacity(MAX+1);
+ let mut closing:Vec<Session>=Vec::with_capacity(MAX);
  let mut buffer=[0u8;1024];
  loop {
-  journal.file.flush()?;
   polls.clear();
   polls.push(libc::pollfd{fd:listener.as_raw_fd(),events:if sessions.len()<MAX {libc::POLLIN}else{0},revents:0});
   for s in &sessions {polls.push(libc::pollfd{fd:s.stream.as_raw_fd(),events:if s.responding{libc::POLLOUT}else{libc::POLLIN},revents:0});}
@@ -62,8 +62,11 @@ fn main()->io::Result<()> {
     }
    }
    if ready&libc::POLLHUP!=0 {close=true}
-   if close {sessions.swap_remove(i);}
+   if close {closing.push(sessions.swap_remove(i));}
   }
+  // One flush per iteration, before any peer can observe its close: a record is on disk by then.
+  journal.file.flush()?;
+  closing.clear();
   if polls[0].revents&libc::POLLIN!=0 {
    for _ in 0..32 {
     if sessions.len()>=MAX{break}

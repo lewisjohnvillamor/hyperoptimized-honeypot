@@ -6,6 +6,8 @@ Experimental defensive network observation project. Not a production-ready honey
 ```sh
 cargo build --release
 cargo test
+python3 tests/observer_smoke.py    # loopback request/response and journal check
+python3 tests/observer_stress.py   # rotation, 128-session cap, idle deadline, restart, status and report
 ```
 
 ## Local testing
@@ -19,4 +21,4 @@ The observer uses bounded poll-based sessions, a fixed scratch buffer, five-seco
 The systemd example binds to loopback intentionally. Before any public deployment, review isolation, outbound firewall policy, resource limits, privacy requirements and hosting terms. Do not deploy alongside production workloads.
 
 ## Validation still required
-Compile and test both binaries, test journal rotation and overload behavior, measure RSS and CPU on a dedicated test VPS. No throughput claims have been validated. Full protocol simulation, unified io_uring application backend, dashboard and epoll backend remain unimplemented.
+Both binaries compile and pass the loopback tests above (journal rotation, session cap and idle deadline included). Still to do: measure RSS and CPU on a dedicated test VPS. No throughput claims have been validated. Full protocol simulation, unified io_uring application backend, dashboard and epoll backend remain unimplemented.
