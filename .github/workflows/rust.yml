@@ -25,7 +25,8 @@ jobs:
         run: |
           DESTDIR="$PWD/stage" ./install.sh
           test -x stage/usr/local/bin/observer -a -f stage/etc/sentinelpot/observer.conf
-          systemd-analyze verify stage/etc/systemd/system/observer.service 2>&1 | grep -v 'is not executable' | (! grep .)
+          # Only complaints about this unit count; runners ship other units that warn.
+          systemd-analyze verify stage/etc/systemd/system/observer.service 2>&1 | grep 'observer\.service' | grep -v 'is not executable' | (! grep .)
       - name: io_uring sensor smoke test
         run: |
           cargo build --release --locked --features uring --bin sentinelpot-uring
