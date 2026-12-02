@@ -27,6 +27,10 @@ jobs:
           OBSERVER_BIN_DIR="$PWD/target/x86_64-unknown-linux-musl/release" python3 tests/alert_test.py
           python3 tests/blocklist_test.py
       - name: Package
+        env:
+          # Set a repository variable named DEB_MAINTAINER ("Name <address>") to put a
+          # real contact in the Debian packages; otherwise a placeholder is used.
+          DEB_MAINTAINER: ${{ vars.DEB_MAINTAINER }}
         run: |
           scripts/package.sh x86_64-unknown-linux-musl
           scripts/package.sh aarch64-unknown-linux-musl
