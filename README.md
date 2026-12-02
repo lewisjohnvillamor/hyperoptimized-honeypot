@@ -97,6 +97,7 @@ journal = /var/lib/sentinelpot/events.log
 | `capture` | `summary` | `none`, `summary` or `prefix`; see below. |
 | `rate_limit_per_minute` | `120` | Journal records per source address per minute. `0` disables. |
 | `forward = IP:PORT` | off | Also send each record to a syslog collector over UDP. See [Forward records](#forward-records). |
+| `forward_key_file = PATH` | off | Sign each forwarded record with the secret in this file. |
 | `run_as = UID:GID` | `65534:65534` | Identity to switch to when started as root outside systemd. |
 
 Unknown settings and malformed values are errors with a line number; the observer refuses to start rather than guess.
@@ -175,6 +176,25 @@ module(load="imudp")
 input(type="imudp" port="514" ruleset="sentinelpot")
 ruleset(name="sentinelpot") { action(type="omfile" file="/var/log/sentinelpot.log" template="RSYSLOG_FileFormat") }
 ```
+
+### Signed records
+
+UDP sender addresses can be forged. If anything acts on the forwarded records, such as the [ufw blocklist](docs/BLOCKLIST.md), and they cross a network you do not control, sign them:
+
+```ini
+forward = 203.0.113.20:5514
+forward_key_file = /run/credentials/observer.service/forward.key
+```
+
+`install.sh` creates the secret in `/etc/sentinelpot/forward.key`, readable by root only; the systemd unit hands the service a private copy at the path above. Outside systemd, point `forward_key_file` at `/etc/sentinelpot/forward.key`; the observer reads it before giving up root. Copy the same file to the receiver.
+
+Each message then carries an HMAC-SHA256 of its JSON body as RFC 5424 structured data, and the body is unchanged:
+
+```text
+<134>1 2026-12-02T06:26:02Z sensor1 sentinelpot - - [sentinelpot@32473 mac="9f2c…64 hex digits"] {"time":1796192762,"src":"203.0.113.9",…}
+```
+
+A receiver that holds the key can reject forged or altered records, and, because the signed body includes the time, stale replays. Signing does not hide anything: records are still readable in transit, and someone on the path can still drop them. The SHA-256 and HMAC code is in `src/lib.rs` and is tested against the published FIPS and RFC 4231 vectors and against Python's `hmac`.
 
 What to know before relying on it:
 
@@ -266,6 +286,7 @@ What the observer does to protect the host it runs on:
 | One source flooding the journal to erase evidence | Per-source record budget per minute. |
 | Log injection, terminal escapes, HTML injection in reports | Journal fields are escaped to printable ASCII; `tools/report.py` HTML-escapes every value. |
 | Journal exposure | Created with mode `0640`, never written through a symlink. |
+| Forged records driving a downstream blocker | Optional HMAC-SHA256 signature on every forwarded record; the key is root-only on disk. |
 | Supply chain | One direct dependency (`libc`), pinned by `Cargo.lock`. |
 
 ### Before exposing it to the internet
@@ -303,5 +324,5 @@ The integration tests cover each persona, journal escaping, capture levels, an i
 - Low interaction: one exchange per connection. No TLS handshake, shell, or login emulation.
 - A request that arrives split across packets is classified from its first packet only.
 - The per-source budget is best-effort: it uses a fixed 4,096-entry table, so two sources that share an entry reset each other's count.
-- Forwarding is UDP syslog only: no TLS, no delivery guarantee, no replay of records missed while the collector was down.
+- Forwarding is UDP syslog only: optionally signed, but not encrypted, with no delivery guarantee and no resending of records missed while the collector was down.
 - Throughput has been measured only on loopback. The systemd unit has been verified with `systemd-analyze`, not yet exercised on a running host.

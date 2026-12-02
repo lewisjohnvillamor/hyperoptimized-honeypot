@@ -526,6 +526,18 @@ fn serve(config: Config) -> Result<(), String> {
     }
     // SAFETY: getter without arguments.
     let started_as_root = unsafe { libc::geteuid() } == 0;
+    // Read while still privileged, so the key file can be root-only.
+    let forward_key = match &config.forward_key_file {
+        Some(path) => {
+            let raw = std::fs::read(path).map_err(|e| format!("cannot read forward_key_file {}: {e}", path.display()))?;
+            let key = raw.trim_ascii().to_vec();
+            if !(32..=4096).contains(&key.len()) {
+                return Err(format!("forward_key_file {} must hold 32 to 4096 characters, found {}", path.display(), key.len()));
+            }
+            Some(key)
+        }
+        None => None,
+    };
     drop_privileges(config.run_as).map_err(|e| format!("cannot drop privileges: {e}"))?;
     // Opened only after the drop, so a journal the service identity cannot write fails here, loudly.
     // SAFETY: getters without arguments.
@@ -549,8 +561,8 @@ fn serve(config: Config) -> Result<(), String> {
     }
     let forwarder = match config.forward {
         Some(target) => {
-            eprintln!("observer: forwarding records to {target} (syslog over UDP)");
-            Some(Forwarder::new(target).map_err(|e| format!("cannot set up forwarding to {target}: {e}"))?)
+            eprintln!("observer: forwarding records to {target} (syslog over UDP, {})", if forward_key.is_some() { "signed" } else { "unsigned" });
+            Some(Forwarder::new(target, forward_key).map_err(|e| format!("cannot set up forwarding to {target}: {e}"))?)
         }
         None => None,
     };

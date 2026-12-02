@@ -19,7 +19,7 @@ An automatic blocker on a live server can lock out the wrong people. The tool is
 
 1. **Fill in `allow` first.** List the addresses you administer the server from, office and VPN ranges, monitoring, payment and partner systems. Allowlisted addresses are never blocked, whatever the honeypot reports.
 2. **Run in dry-run for a few days.** It is the default. The log shows every block it would have made; check that none of them is someone you know.
-3. **Protect the path the records travel.** Whoever can feed this tool records can make it block addresses. See [Choosing how records arrive](#choosing-how-records-arrive).
+3. **Protect the path the records travel.** Whoever can feed this tool records can make it block addresses. Over the internet, use signed forwarding. See [Choosing how records arrive](#choosing-how-records-arrive).
 
 It will not help if your server sits behind a load balancer, CDN or reverse proxy on another machine: `ufw` then only ever sees the proxy's address, never the attacker's. Block at the proxy instead.
 
@@ -48,44 +48,60 @@ This installs `/usr/local/sbin/sentinelpot-blocklist`, `/etc/sentinelpot/blockli
 
 ## Choosing how records arrive
 
-| | Forwarded over UDP | Pulled over SSH |
-|---|---|---|
-| How | The sensor sends each record as it happens (`forward = …`). | This server fetches the sensor's journal every few minutes. |
-| Delay before a block | Seconds | Up to the schedule interval |
-| Authenticated | **No.** UDP sender addresses can be forged. | Yes, by SSH. |
-| Use when | Sensor and server share a private network or a VPN such as WireGuard. | They only reach each other over the internet. |
+| | Signed UDP | Plain UDP | Pulled over SSH |
+|---|---|---|---|
+| How | The sensor sends each record as it happens, with an HMAC-SHA256 signature. | The same, unsigned. | This server fetches the sensor's journal every few minutes. |
+| Delay before a block | Seconds | Seconds | Up to the schedule interval |
+| Proof the record came from the sensor | Yes, by shared secret | **No.** Sender addresses can be forged. | Yes, by SSH |
+| Use when | The machines reach each other over the internet. **The usual choice.** | Both are on a private network or VPN you control. | You would rather not open a UDP port at all. |
 
-If records cross the open internet, use the SSH method. With UDP over an untrusted network, anyone who learns the port could forge records from the sensor's address and have this server block addresses of their choosing, within the limits in the table above.
+Never use plain UDP across the internet: anyone who learns the port could forge records from the sensor's address and have this server block addresses of their choosing.
 
-### Method 1: forwarded over UDP
+### Method 1: forwarded over UDP, signed
 
-On this server, in `/etc/sentinelpot/blocklist.conf`:
+**On the sensor.** `install.sh` already created a secret in `/etc/sentinelpot/forward.key`. In `/etc/sentinelpot/observer.conf`, with this server's public address:
+
+```ini
+forward = 203.0.113.20:5514
+forward_key_file = /run/credentials/observer.service/forward.key
+```
+
+```sh
+sudo systemctl restart observer
+journalctl -u observer -n 5 --no-pager      # expect: forwarding records to ... (syslog over UDP, signed)
+sudo cat /etc/sentinelpot/forward.key       # copy this one line
+```
+
+**On this server.** Save the same secret, readable by root only:
+
+```sh
+sudo install -d -m 0755 /etc/sentinelpot
+sudo sh -c 'umask 077; cat > /etc/sentinelpot/forward.key'      # paste the line, press Enter, then Ctrl-D
+```
+
+In `/etc/sentinelpot/blocklist.conf`, with this server's address and the sensor's public address:
 
 ```ini
 allow = YOUR.ADMIN.ADDRESS
-listen = 10.0.0.5:5514      # this server's private address
-sensor = 10.0.0.9           # the sensor's private address
+listen = 203.0.113.20:5514
+sensor = 198.51.100.30
+key_file = /etc/sentinelpot/forward.key
 ```
 
-Let only the sensor reach that port:
+Let only the sensor reach the port, then start:
 
 ```sh
-sudo ufw allow from 10.0.0.9 to 10.0.0.5 port 5514 proto udp
-```
-
-On the sensor, in `/etc/sentinelpot/observer.conf`, then `sudo systemctl restart observer`:
-
-```ini
-forward = 10.0.0.5:5514
-```
-
-Start the collector:
-
-```sh
+sudo ufw allow from 198.51.100.30 to any port 5514 proto udp
 sentinelpot-blocklist --check
 sudo systemctl enable --now sentinelpot-blocklist
-journalctl -fu sentinelpot-blocklist
+journalctl -fu sentinelpot-blocklist          # expect: ... signed records only ...
 ```
+
+With `key_file` set, the collector refuses any record that is unsigned, signed with a different key, altered after signing, dated more than two minutes from its own clock, or a copy of one it already counted. Both machines therefore need roughly correct clocks; the default time synchronisation on Ubuntu and Debian is enough.
+
+What signing does not do: it does not encrypt (the addresses of whoever probed your honeypot are visible in transit), and it cannot stop someone on the network path from dropping records. Treat the secret like a password. If the sensor is ever compromised, generate a new one on both sides; until then an intruder holding it could have this server block addresses, within the cap, the allowlist and the per-minute limit.
+
+To use plain UDP on a private network instead, leave out `forward_key_file` and `key_file`.
 
 ### Method 2: pulled over SSH
 
@@ -157,6 +173,7 @@ If you are locked out: log in through your provider's console and run `sudo sent
 | `allow = ADDRESS or CIDR` | none | Never block. Repeatable. |
 | `listen = IP:PORT` | unset | Receive forwarded records over UDP on this address. |
 | `sensor = IP` | none | Accept forwarded records only from this address. Repeatable; required with `listen`. |
+| `key_file = PATH` | unset | The sensor's signing secret. When set, only correctly signed, fresh records are accepted. |
 | `block_kinds` | `http ssh tls tcp ratelimited` | Record kinds that count against a source. Add `silent` to count bare scans. |
 | `threshold` | `3` | Counted records within the window before a block. |
 | `window_minutes` | `10` | The counting window. |
@@ -170,4 +187,4 @@ If you are locked out: log in through your provider's console and run `sudo sent
 - **Each block is one ufw rule.** Adding or removing one takes ufw a moment, and thousands of rules slow packet filtering. That is why the cap is modest. For blocklists in the tens of thousands, use an nftables or ipset set instead of this tool.
 - **Shared addresses.** A block on an address used by many people (mobile carriers, corporate gateways, VPN exits) blocks all of them. Short blocks and a threshold above 1 keep the cost of that low.
 - **The pull method skips late records.** A record written in the same second as the newest one already processed is not counted.
-- **Not yet exercised on a live host.** The tool is tested against the real `ufw` command on an inactive firewall and against a stand-in; the systemd unit and the SSH pull recipe have not been run on a real server. Dry-run first.
+- **Not yet exercised on a live host.** The tool is tested against the real `ufw` command on an inactive firewall and against a stand-in; the systemd units, the credential hand-off for the signing key and the SSH pull recipe have not been run on a real server. Dry-run first.

@@ -9,6 +9,10 @@ ExecStart=/usr/local/bin/observer --config /etc/sentinelpot/observer.conf
 Restart=on-failure
 RestartSec=2
 
+# The signing key for forwarded records stays root-only on disk; systemd hands
+# the service a private copy at /run/credentials/observer.service/forward.key.
+LoadCredential=forward.key:/etc/sentinelpot/forward.key
+
 # Identity: a throwaway unprivileged user that owns only /var/lib/sentinelpot.
 DynamicUser=yes
 StateDirectory=sentinelpot

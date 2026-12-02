@@ -11,6 +11,7 @@ import resource
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -162,6 +163,45 @@ def test_forwarding_sends_syslog_json(tmp):
                 pass
             assert kinds.count("ratelimited") in (1, 2) and len(kinds) <= 8, kinds
             assert len(journal.read_text().splitlines()) == len(kinds) + 2, "journal and collector must agree"
+
+
+def test_signed_forwarding_verifies_in_the_collector(tmp):
+    # Load the collector's own parser, so the Rust signer is checked against the code that will verify it.
+    import hashlib, hmac, importlib.machinery, importlib.util
+    path = str(pathlib.Path(__file__).resolve().parent.parent / "collector/sentinelpot-blocklist")
+    loader = importlib.machinery.SourceFileLoader("blocklist", path)
+    collector_code = importlib.util.module_from_spec(importlib.util.spec_from_loader("blocklist", loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(collector_code)
+
+    key = b"k" * 40
+    keyfile = pathlib.Path(tmp) / "forward.key"
+    keyfile.write_bytes(key + b"\n")
+    keyfile.chmod(0o600)   # root-only: the observer must read it before dropping privileges
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as collector:
+        collector.bind(("127.0.0.1", 0))
+        collector.settimeout(3)
+        settings = {"rate_limit_per_minute": 0, "forward": f"127.0.0.1:{collector.getsockname()[1]}", "forward_key_file": keyfile}
+        with observer(tmp, settings) as (ports, _, _):
+            collector.recv(4096)  # the readiness probe
+            exchange(ports[0], b'GET /"] tricky HTTP/1.1\r\nUser-Agent: sig"] /1\r\n\r\n')
+            datagram = collector.recv(4096)
+    header, body = datagram.split(b'"] ', 1)
+    mac = header.split(b'[sentinelpot@32473 mac="', 1)[1]
+    assert mac == hmac.new(key, body, hashlib.sha256).hexdigest().encode()
+    when, source, kind, parsed_mac = collector_code.parse_forwarded(datagram, key)
+    assert (source, kind, parsed_mac) == ("127.0.0.1", "http", mac) and abs(when - time.time()) < 10
+    assert json.loads(body)["detail"] == 'GET /"] tricky HTTP/1.1'
+    assert collector_code.parse_forwarded(datagram, b"x" * 40) is None, "wrong key"
+    assert collector_code.parse_forwarded(datagram.replace(b"127.0.0.1", b"127.0.0.9"), key) is None, "tampered body"
+    assert collector_code.parse_forwarded(datagram, None) is None, "a signed message is not accepted as unsigned"
+
+    short = pathlib.Path(tmp) / "short.key"
+    short.write_text("too short\n")
+    conf = pathlib.Path(tmp) / "short.conf"
+    conf.write_text(f"listen = 127.0.0.1:{free_port()}\nforward = 127.0.0.1:9\nforward_key_file = {short}\n")
+    refused = subprocess.run([OBSERVER, "--config", str(conf)], capture_output=True, text=True, timeout=5)
+    assert refused.returncode != 0 and "must hold 32 to 4096 characters" in refused.stderr, refused.stderr
 
 
 def test_forwarding_to_dead_collector_is_harmless(tmp):

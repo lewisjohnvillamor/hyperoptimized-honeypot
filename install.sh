@@ -54,6 +54,11 @@ if [ -e "$ETC/observer.conf" ]; then
 else
     install -m 0644 deploy/observer.conf "$ETC/observer.conf"
 fi
+# Secret for signing forwarded records. Always present so the unit can load it;
+# unused until forward_key_file is set in the configuration.
+if [ ! -e "$ETC/forward.key" ]; then
+    (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$ETC/forward.key")
+fi
 "$BIN/observer" --check --config "$ETC/observer.conf" >/dev/null
 
 if have_systemd; then

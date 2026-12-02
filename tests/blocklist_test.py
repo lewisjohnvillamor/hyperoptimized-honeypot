@@ -182,6 +182,83 @@ def test_udp_only_accepts_configured_sensors(tmp):
     assert list(bench.state()["blocks"]) == [A], "state is saved on shutdown"
 
 
+def test_signed_records_only(tmp):
+    import hashlib, hmac
+    key = b"s" * 48
+    (pathlib.Path(tmp) / "forward.key").write_bytes(key + b"\n")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    bench = Bench(tmp, listen=f"127.0.0.1:{port}", sensor="127.0.0.1", threshold=1, key_file=pathlib.Path(tmp) / "forward.key")
+    daemon = subprocess.Popen([sys.executable, TOOL, "--config", str(bench.conf)], stderr=subprocess.PIPE, text=True)
+
+    def message(source, signing_key, age=0, kind="http"):
+        body = json.dumps({"time": int(time.time()) - age, "src": source, "src_port": 1, "dst_port": 80, "kind": kind, "bytes": 1, "detail": "", "user_agent": ""}).encode()
+        if signing_key is None:
+            return b"<134>1 2026-01-01T00:00:00Z host sentinelpot - - - " + body
+        mac = hmac.new(signing_key, body, hashlib.sha256).hexdigest().encode()
+        return b'<134>1 2026-01-01T00:00:00Z host sentinelpot - - [sentinelpot@32473 mac="' + mac + b'"] ' + body
+
+    try:
+        time.sleep(1)
+        assert daemon.poll() is None, daemon.stderr.read()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            target = ("127.0.0.1", port)
+            sender.sendto(message(A, None), target)                       # unsigned
+            sender.sendto(message(A, b"w" * 48), target)                  # wrong key
+            sender.sendto(message(A, key).replace(A.encode(), b"8.8.4.4"), target)   # body altered after signing
+            sender.sendto(message(A, key, age=3600), target)              # an old capture replayed
+            sender.sendto(message(A, key)[:-5], target)                   # truncated
+            time.sleep(.5)
+            assert bench.ufw() == [], "forged, altered and stale records must not cause a block"
+            genuine = message(B, key)
+            for _ in range(3):
+                sender.sendto(genuine, target)                            # the same datagram replayed
+            for _ in range(30):
+                if bench.ufw():
+                    break
+                time.sleep(.1)
+            time.sleep(.3)
+        assert bench.ufw() == [f"prepend deny from {B} comment sentinelpot"], bench.ufw()
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        errors = daemon.stderr.read()
+        daemon.stderr.close()
+    assert "signed records only" in errors and "Traceback" not in errors, errors
+
+
+def test_replayed_signed_record_counts_once(tmp):
+    import hashlib, hmac
+    key = b"r" * 32
+    (pathlib.Path(tmp) / "forward.key").write_bytes(key)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    bench = Bench(tmp, listen=f"127.0.0.1:{port}", sensor="127.0.0.1", threshold=3, key_file=pathlib.Path(tmp) / "forward.key")
+    daemon = subprocess.Popen([sys.executable, TOOL, "--config", str(bench.conf)], stderr=subprocess.PIPE, text=True)
+    try:
+        time.sleep(1)
+        body = json.dumps({"time": int(time.time()), "src": A, "src_port": 7, "dst_port": 80, "kind": "http", "bytes": 1, "detail": "", "user_agent": ""}).encode()
+        datagram = b'<134>1 t host sentinelpot - - [sentinelpot@32473 mac="' + hmac.new(key, body, hashlib.sha256).hexdigest().encode() + b'"] ' + body
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            for _ in range(20):
+                sender.sendto(datagram, ("127.0.0.1", port))
+        time.sleep(1)
+        assert bench.ufw() == [], "one genuine record replayed twenty times is still one record, below a threshold of three"
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        daemon.stderr.close()
+
+
+def test_key_file_is_validated(tmp):
+    bench = Bench(tmp, key_file=pathlib.Path(tmp) / "missing.key")
+    assert bench.run("--check").returncode == 78
+    (pathlib.Path(tmp) / "missing.key").write_text("short")
+    assert "32 to 4096" in bench.run("--check").stderr
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for test in tests:

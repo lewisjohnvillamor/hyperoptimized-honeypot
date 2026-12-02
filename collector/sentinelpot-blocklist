@@ -7,6 +7,7 @@ enough, adds a `ufw deny from ADDRESS` rule that it removes again after a set
 time. Standard library only.
 
     sentinelpot-blocklist --config FILE            serve: receive forwarded records over UDP
+                                                   (signed, when `key_file` is set)
     sentinelpot-blocklist --config FILE --journal PATH|-
                                                    one pass over an observer journal, then exit
     sentinelpot-blocklist --config FILE --check    validate and print the configuration
@@ -19,6 +20,8 @@ until the configuration says `dry_run = no`.
 """
 import argparse
 import collections
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -33,6 +36,7 @@ import time
 COMMENT = "sentinelpot"
 KINDS = ("http", "tls", "ssh", "tcp", "silent", "ratelimited")
 MAX_TRACKED = 50_000  # sources remembered while below the threshold
+MAX_CLOCK_SKEW = 120  # seconds a signed record's time may differ from this machine's clock
 NEW_BLOCKS_PER_MINUTE = 30  # bounds firewall churn, and the damage a burst of bad input can do
 
 
@@ -44,6 +48,8 @@ class Config:
     def __init__(self):
         self.listen = None            # (host, port) for UDP
         self.sensors = []             # addresses allowed to send records
+        self.key_file = None          # shared secret; when set, unsigned records are refused
+        self.key = None
         self.allow = []               # networks never blocked
         self.kinds = {"http", "ssh", "tls", "tcp", "ratelimited"}
         self.threshold = 3
@@ -77,6 +83,8 @@ class Config:
                 self.sensors.append(ipaddress.ip_address(value))
             except ValueError:
                 raise ConfigError(f"`{value}` is not an IP address")
+        elif key == "key_file" and value:
+            self.key_file = value
         elif key == "allow":
             try:
                 self.allow.append(ipaddress.ip_network(value, strict=False))
@@ -104,7 +112,7 @@ class Config:
         elif key == "ufw" and value:
             self.ufw = value
         else:
-            raise ConfigError("unknown setting" if key not in ("state", "ufw") else "empty value")
+            raise ConfigError("unknown setting" if key not in ("state", "ufw", "key_file") else "empty value")
 
     @classmethod
     def load(cls, path):
@@ -125,6 +133,14 @@ class Config:
                 config.set(key.strip(), value.strip())
             except ConfigError as e:
                 raise ConfigError(f"{path}: line {number}: {key.strip()}: {e}")
+        if config.key_file:
+            try:
+                with open(config.key_file, "rb") as f:
+                    config.key = f.read(8192).strip()
+            except OSError as e:
+                raise ConfigError(f"key_file {config.key_file}: {e.strerror}")
+            if not 32 <= len(config.key) <= 4096:
+                raise ConfigError(f"key_file {config.key_file} must hold 32 to 4096 characters, found {len(config.key)}")
         return config
 
     def describe(self):
@@ -133,6 +149,8 @@ class Config:
             host, port = self.listen
             out.append(f"listen = {'[' + host + ']' if ':' in host else host}:{port}")
         out += [f"sensor = {s}" for s in self.sensors]
+        if self.key_file:
+            out.append(f"key_file = {self.key_file}")
         out += [f"allow = {n}" for n in self.allow]
         out += [
             f"block_kinds = {' '.join(k for k in KINDS if k in self.kinds)}",
@@ -151,8 +169,9 @@ class Config:
             out.append("no `allow` entries: add the addresses you administer this server from, so they can never be blocked")
         if self.listen and not self.sensors:
             out.append("`listen` is set but no `sensor`: every datagram will be ignored")
-        if self.listen and not ipaddress.ip_address(self.listen[0]).is_private:
-            out.append("`listen` is a public address: UDP senders can be forged; use a private network or VPN, or --journal over SSH")
+        address = ipaddress.ip_address(self.listen[0]) if self.listen else None
+        if address and not self.key and (address.is_unspecified or not address.is_private):
+            out.append("`listen` is a public address and no `key_file` is set: UDP senders can be forged; set key_file (and forward_key_file on the sensor)")
         return out
 
 
@@ -174,11 +193,28 @@ def local_addresses():
     return found
 
 
-def parse_forwarded(datagram):
-    """(time, source, kind) from one forwarded syslog datagram, or None."""
+SIGNED = b' sentinelpot - - [sentinelpot@32473 mac="'
+UNSIGNED = b" sentinelpot - - - "
+
+
+def parse_forwarded(datagram, key=None):
+    """(time, source, kind, mac) from one forwarded syslog datagram, or None.
+
+    With a key, the datagram must carry a valid HMAC-SHA256 of its JSON body;
+    unsigned or wrongly signed datagrams are refused. `mac` is None when unsigned.
+    """
     try:
-        event = json.loads(datagram.decode("ascii").split(" - - - ", 1)[1])
-        return int(event["time"]), str(event["src"]), str(event["kind"])
+        mac = None
+        if key is not None:
+            header, body = datagram.split(b'"] ', 1)
+            mac = header.split(SIGNED, 1)[1]
+            expected = hmac.new(key, body, hashlib.sha256).hexdigest().encode()
+            if not hmac.compare_digest(mac, expected):
+                return None
+        else:
+            body = datagram.split(UNSIGNED, 1)[1]
+        event = json.loads(body.decode("ascii"))
+        return int(event["time"]), str(event["src"]), str(event["kind"]), mac
     except (ValueError, IndexError, KeyError, TypeError, UnicodeDecodeError):
         return None
 
@@ -350,12 +386,13 @@ def serve(blocklist):
     stop = []
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.append(True))
-    log(f"listening on {config.listen[0]}:{config.listen[1]} for {len(config.sensors)} sensor(s); "
+    log(f"listening on {config.listen[0]}:{config.listen[1]} for {len(config.sensors)} sensor(s), {'signed records only' if config.key else 'UNSIGNED records'}; "
         f"{len(blocklist.blocks)} existing block(s); {'DRY RUN, nothing will be changed' if config.dry_run else 'live'}")
     for warning in config.warnings():
         log(f"warning: {warning}")
     sensors = {str(s) for s in config.sensors}
     ignored, housekeeping = 0, 0.0
+    replayed = {}  # mac -> record time, for signed records still inside the accepted window
     while not stop:
         try:
             ready, _, _ = select.select([sock], [], [], 5)
@@ -370,19 +407,30 @@ def serve(blocklist):
                     break
                 origin = ipaddress.ip_address(sender[0])
                 origin = getattr(origin, "ipv4_mapped", None) or origin
-                record = parse_forwarded(datagram) if str(origin) in sensors else None
+                record = parse_forwarded(datagram, config.key) if str(origin) in sensors else None
                 if record is None:
                     ignored += 1
                     continue
-                when, source, kind = record
-                # A sensor's clock is not trusted to backdate or postdate a record.
-                blocklist.observe(min(max(when, now - 60), now), source, kind, now)
+                when, source, kind, mac = record
+                if mac is None:
+                    # Unsigned: the stated time proves nothing, so treat the record as arriving now.
+                    when = min(max(when, now - 60), now)
+                elif abs(when - now) > MAX_CLOCK_SKEW or mac in replayed:
+                    # Signed but stale, or a copy of one already counted: a replay, or clocks far apart.
+                    ignored += 1
+                    continue
+                else:
+                    replayed[mac] = when
+                    when = min(when, now)
+                blocklist.observe(when, source, kind, now)
         if time.monotonic() - housekeeping >= 30:
             housekeeping = time.monotonic()
             blocklist.expire(now)
             blocklist.save()
+            for mac in [m for m, when in replayed.items() if when < now - MAX_CLOCK_SKEW]:
+                del replayed[mac]
             if ignored:
-                log(f"ignored {ignored} datagram(s) that were malformed or not from a configured sensor")
+                log(f"ignored {ignored} datagram(s): malformed, not from a configured sensor, unsigned or badly signed, stale or repeated")
                 ignored = 0
     blocklist.save()
     log("stopped; existing blocks stay in place until they expire on the next run, or use --flush")

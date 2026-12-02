@@ -28,6 +28,7 @@ CONFIG FILE (one `key = value` per line, `#` starts a comment):
     capture = summary                     none | summary | prefix
     rate_limit_per_minute = 120           journal records per source address; 0 = unlimited
     forward = IP:PORT                     also send each record there as syslog over UDP
+    forward_key_file = PATH               sign forwarded records with the secret in this file
     run_as = UID:GID                      identity to drop to when started as root
 ";
 
@@ -100,6 +101,7 @@ pub struct Config {
     pub capture: Capture,
     pub rate_limit_per_minute: u32,
     pub forward: Option<SocketAddr>,
+    pub forward_key_file: Option<PathBuf>,
     pub run_as: Option<(u32, u32)>,
 }
 
@@ -114,6 +116,7 @@ impl Default for Config {
             capture: Capture::Summary,
             rate_limit_per_minute: 120,
             forward: None,
+            forward_key_file: None,
             run_as: None,
         }
     }
@@ -177,6 +180,7 @@ impl Config {
                 }
                 self.forward = Some(target);
             }
+            "forward_key_file" if !value.is_empty() => self.forward_key_file = Some(value.into()),
             "capture" => {
                 self.capture = match value {
                     "none" => Capture::None,
@@ -190,7 +194,7 @@ impl Config {
                 let id = |s: &str| number(s.trim(), 1, u32::MAX as u64 - 1).map(|n| n as u32);
                 self.run_as = Some((id(uid).map_err(|e| format!("uid: {e}"))?, id(gid).map_err(|e| format!("gid: {e}"))?));
             }
-            "journal" => return Err("empty path".into()),
+            "journal" | "forward_key_file" => return Err("empty path".into()),
             other => return Err(format!("unknown setting `{other}`")),
         }
         Ok(())
@@ -219,6 +223,9 @@ impl Config {
             self.journal.display(), self.journal_max_bytes, self.max_sessions, self.timeout.as_secs(), self.capture.name(), self.rate_limit_per_minute);
         if let Some(target) = self.forward {
             out += &format!("forward = {target}\n");
+        }
+        if let Some(path) = &self.forward_key_file {
+            out += &format!("forward_key_file = {}\n", path.display());
         }
         if let Some((uid, gid)) = self.run_as {
             out += &format!("run_as = {uid}:{gid}\n");
@@ -256,6 +263,9 @@ pub fn from_args(args: impl Iterator<Item = String>, read: impl Fn(&str) -> std:
     if config.listen.is_empty() {
         config.listen.push(Listen { addr: address("127.0.0.1:8089")?, persona: Persona::Http });
     }
+    if config.forward_key_file.is_some() && config.forward.is_none() {
+        return Err("forward_key_file is set but forward is not".into());
+    }
     if config.listen.len() > 64 {
         return Err("at most 64 listen addresses".into());
     }
@@ -287,6 +297,9 @@ mod tests {
         assert_eq!((c.journal_max_bytes, c.capture, c.run_as), (2 << 20, Capture::None, Some((990, 990))));
         assert_eq!(c.forward, Some("10.0.0.5:514".parse().unwrap()));
         assert!(c.describe().contains("forward = 10.0.0.5:514"));
+        assert!(run(&["-c", "x"], "forward_key_file = /etc/k\n").unwrap_err().contains("forward is not"));
+        let Command::Run(c) = run(&["-c", "x"], "forward = 10.0.0.5:514\nforward_key_file = /etc/k\n").unwrap() else { panic!() };
+        assert_eq!(c.forward_key_file, Some(PathBuf::from("/etc/k")));
         let Command::Run(c) = run(&["-c", "x", "127.0.0.1:9", "j.log"], file).unwrap() else { panic!() };
         assert_eq!((c.listen.len(), c.journal), (1, PathBuf::from("j.log")));
     }
