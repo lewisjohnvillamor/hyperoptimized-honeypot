@@ -123,7 +123,9 @@ PY
     observer-status --json /var/lib/sentinelpot/events.log | python3 -c '
 import json, sys
 s = json.load(sys.stdin)
-assert s["kinds"]["http"] >= 1 and s["kinds"]["tcp"] >= 1, s
+# The FTP and SMB connections sent nothing, so they are journaled as silent.
+assert s["kinds"]["http"] >= 1 and s["kinds"]["silent"] >= 2, s
+assert {"21", "445", "8089"} <= {p["value"] for p in s["ports"]}, s
 assert any(r["value"] == "GET /ci-check HTTP/1.1" for r in s["top_requests"]), s'
     for _ in $(seq 20); do grep -q "HONEYPOT HIT on ci" "$received" && break; sleep .5; done
     grep -q "HONEYPOT HIT on ci" "$received" || fail "no alert reached the webhook"
