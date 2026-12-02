@@ -29,10 +29,10 @@ def free_port():
 
 
 @contextlib.contextmanager
-def observer(directory, settings, personas=("http",), writable=True):
+def observer(directory, settings, personas=("http",)):
     """Run an observer with one loopback listener per persona; yields (ports, journal, process)."""
     directory = pathlib.Path(directory)
-    if os.geteuid() == 0 and writable:
+    if os.geteuid() == 0:
         # Started as root the observer drops to an unprivileged identity, which must own the journal directory.
         uid, gid = map(int, settings.get("run_as", "65534:65534").split(":"))
         os.chown(directory, uid, gid)
@@ -221,11 +221,13 @@ def test_root_is_dropped(tmp):
         assert exchange(ports[0], b"GET / HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404")
         assert journal.stat().st_uid == 4242
     # A journal directory the service identity cannot write must fail at startup, not later.
+    # Run directly rather than through observer(): the port is bound for an instant before
+    # the journal is opened, so a readiness probe could mistake a failing start for a good one.
     try:
-        with observer(locked, {}, writable=False):
-            raise AssertionError("observer started with an unwritable journal")
-    except RuntimeError as error:
-        assert "cannot open journal" in str(error), error
+        failed = subprocess.run([OBSERVER, f"127.0.0.1:{free_port()}", str(locked / "events.log")], capture_output=True, text=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        raise AssertionError("observer started with an unwritable journal")
+    assert failed.returncode != 0 and "cannot open journal" in failed.stderr and "switched to uid 65534" in failed.stderr, failed.stderr
 
 
 if __name__ == "__main__":
