@@ -96,6 +96,7 @@ journal = /var/lib/sentinelpot/events.log
 | `timeout_seconds` | `5` | How long a connection may stay open. |
 | `capture` | `summary` | `none`, `summary` or `prefix`; see below. |
 | `rate_limit_per_minute` | `120` | Journal records per source address per minute. `0` disables. |
+| `forward = IP:PORT` | off | Also send each record to a syslog collector over UDP. See [Forward records](#forward-records). |
 | `run_as = UID:GID` | `65534:65534` | Identity to switch to when started as root outside systemd. |
 
 Unknown settings and malformed values are errors with a line number; the observer refuses to start rather than guess.
@@ -151,6 +152,64 @@ cut -f2 events.log | sort | uniq -c | sort -rn | head      # busiest sources
 awk -F'\t' '$5=="http"{print $7}' events.log | sort | uniq -c | sort -rn | head
 ```
 
+## Forward records
+
+The journal on the sensor is small and is the first thing an intruder on that machine would delete. To keep history and to react to what the sensor sees, send records somewhere else as they happen:
+
+```ini
+forward = 10.0.0.5:514
+```
+
+Each journal record is then also sent as one UDP datagram: an RFC 5424 syslog header (`local0.info`, app name `sentinelpot`) with a JSON body.
+
+```text
+<134>1 2026-12-02T06:26:02Z sensor1 sentinelpot - - - {"time":1796192762,"src":"203.0.113.9","src_port":37074,"dst_port":80,"kind":"http","bytes":83,"detail":"GET /.env HTTP/1.1","user_agent":"Mozilla/5.0"}
+```
+
+See it arrive before wiring up a real collector: run `nc -ul 5514` on the receiving machine and set `forward` to its address and port 5514.
+
+rsyslog, syslog-ng, Vector, Fluent Bit, Graylog, Splunk and most SIEMs accept this as a plain UDP syslog input. A minimal rsyslog receiver, as a starting point:
+
+```text
+module(load="imudp")
+input(type="imudp" port="514" ruleset="sentinelpot")
+ruleset(name="sentinelpot") { action(type="omfile" file="/var/log/sentinelpot.log" template="RSYSLOG_FileFormat") }
+```
+
+What to know before relying on it:
+
+- **It is UDP: unencrypted and lossy.** Send to a collector on a private network or over a VPN such as WireGuard, or to a log agent on `127.0.0.1` that relays over TLS. Do not send across the open internet.
+- **Delivery is best effort.** If the collector is down or slow, datagrams are dropped; the observer never waits and never retries. The local journal is always written and stays the record of truth.
+- **The per-source budget applies.** A flood against the sensor cannot be turned into a flood against the collector.
+- **Fields are the journal's, escaped the same way**, so `detail` and `user_agent` never contain control characters. Empty fields are empty strings.
+- **The destination is a numeric address.** The observer does not resolve names.
+
+## Acting on detections
+
+Nothing legitimate ever connects to a honeypot, so every record is a signal. What that signal is worth depends entirely on where the sensor sits.
+
+| Where the sensor is | What a hit means | Sensible response |
+|---|---|---|
+| **Inside your network**, on an address nothing should talk to | A machine you own is scanning or has been compromised, or someone is inside. Rare and serious. | Alert a person immediately on any record. Identify the source host and investigate it. |
+| **On the public internet** | Background noise: thousands of bots a day, none of them aimed at you. | Do not alert per record. Collect, summarise, and use the data. |
+
+For a public sensor, in rough order of value:
+
+1. **Keep the evidence off the box.** Turn on `forward`. Everything else builds on this.
+2. **Look for change, not volume.** Review `observer-status` daily or chart the forwarded data. A new URL in the top requests often tracks a newly exploited vulnerability; a new port in demand shows what is being hunted this week.
+3. **Protect your real servers with what it learns.** An address that touched the honeypot has no business reaching production. Feed sources into a firewall set on those servers, with care:
+   - Block for hours or days, never permanently. Addresses are reassigned and shared.
+   - Keep an allowlist of your own addresses, monitoring services and partners, checked before any block.
+   - Prefer sources seen doing something specific (requesting `/.env`, speaking SSH) over every `silent` scan, which includes benign research scanners.
+   - Cap the size of the blocklist and expire entries automatically.
+4. **Report or share**, if you want to contribute: abuse contacts and community blocklists accept this kind of data. Check their submission rules first.
+
+What not to do:
+
+- **Do not strike back.** Scanning, exploiting or flooding a source is illegal in most places, and the source is usually someone else's compromised machine.
+- **Do not let the sensor take action itself.** It only observes and forwards, by design. Anything that blocks or alerts should run on the collector, where a bug or a compromise of the sensor cannot be turned against your network.
+- **Do not act on a single record automatically** where the action is disruptive. Automated blocking belongs on addresses you could afford to block by mistake.
+
 ## What to expect
 
 **Footprint**, with default settings:
@@ -197,7 +256,7 @@ What the observer does to protect the host it runs on:
 | Risk | Mitigation |
 |---|---|
 | Memory-safety bug reachable from the network | Written in Rust. The `unsafe` blocks are direct system calls on buffers the process owns. Input is only ever compared against fixed prefixes and copied, escaped, into the journal. |
-| Compromised process used to attack others | The process never calls `connect()`. The systemd unit removes that system call entirely, along with every privileged one. |
+| Compromised process used to attack others | The process never calls `connect()`, with or without forwarding. The systemd unit removes that system call entirely, along with every privileged one, so no outbound TCP connection is possible. The unit cannot restrict UDP by destination; if that matters, add a firewall rule that drops outbound traffic from the sensor except to your collector. |
 | Running as root | With systemd: a throwaway `DynamicUser` holding only the capability to bind low ports. Without systemd: binds, then permanently switches to `run_as` and sets `no_new_privs` before reading any network data. |
 | Filesystem access | The unit makes the whole filesystem read-only except `/var/lib/sentinelpot`, hides `/home`, `/proc` entries of other processes and devices. `systemd-analyze security` rates it 1.5 ("OK"). |
 | Memory or descriptor exhaustion | All memory is allocated at startup. Sessions are capped; the oldest is evicted when full. |
@@ -232,7 +291,7 @@ cargo test --release                 # unit tests
 python3 tests/observer_smoke.py      # integration tests against target/release
 ```
 
-The integration tests cover each persona, journal escaping, capture levels, an idle-connection flood, rate limiting, rotation, configuration errors and, when run as root, the privilege drop.
+The integration tests cover each persona, journal escaping, capture levels, an idle-connection flood, rate limiting, rotation, forwarding to a live and to a dead collector, configuration errors and, when run as root, the privilege drop.
 
 `cargo build --release --features uring` also builds `sentinelpot-uring`, an experimental io_uring sensor that only counts connections. It is not installed and is the only code that uses the optional `io-uring` crate.
 
@@ -242,5 +301,5 @@ The integration tests cover each persona, journal escaping, capture levels, an i
 - Low interaction: one exchange per connection. No TLS handshake, shell, or login emulation.
 - A request that arrives split across packets is classified from its first packet only.
 - The per-source budget is best-effort: it uses a fixed 4,096-entry table, so two sources that share an entry reset each other's count.
-- The journal has no built-in shipping. Tail the file with your log agent if you want it elsewhere.
+- Forwarding is UDP syslog only: no TLS, no delivery guarantee, no replay of records missed while the collector was down.
 - Throughput has been measured only on loopback. The systemd unit has been verified with `systemd-analyze`, not yet exercised on a running host.

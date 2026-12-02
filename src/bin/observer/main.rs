@@ -9,10 +9,12 @@
 //! what it receives beyond classifying the first bytes, and drops privileges
 //! before it reads a single byte from the network.
 mod config;
+mod forward;
 mod journal;
 mod limiter;
 
 use config::{Capture, Command, Config, Persona};
+use forward::{Fields, Forwarder};
 use journal::Journal;
 use limiter::{Admit, Limiter};
 use sentinelpot::escape_into;
@@ -83,9 +85,11 @@ struct Log {
     journal: Journal,
     limiter: Limiter,
     capture: Capture,
+    forwarder: Option<Forwarder>,
     line: Vec<u8>,
     dropped: u64,
     last_complaint: u64,
+    last_forward_complaint: u64,
 }
 
 struct Peer {
@@ -110,12 +114,32 @@ impl Log {
             (Capture::Prefix, _) => (data, b""),
             (Capture::Summary, _) => (b"", b""),
         };
+        let detail_at = self.line.len();
         escape_into(&mut self.line, detail, if kind == Kind::Http { 256 } else { 64 });
+        let agent_at = self.line.len() + 1;
         self.line.push(b'\t');
         escape_into(&mut self.line, agent, 160);
         self.line.push(b'\n');
         if let Err(error) = self.journal.append(&self.line) {
             self.complain(stamp, &error);
+        }
+        // Forward the same escaped fields, after the per-source budget, so the
+        // sensor cannot be driven to flood its collector.
+        if let Some(forwarder) = &mut self.forwarder {
+            let fields = Fields {
+                stamp,
+                source: peer.address,
+                source_port: peer.port,
+                local_port: peer.local_port,
+                kind: name,
+                bytes: data.len(),
+                detail: &self.line[detail_at..agent_at - 1],
+                user_agent: &self.line[agent_at..self.line.len() - 1],
+            };
+            if !forwarder.send(&fields) && stamp >= self.last_forward_complaint + 60 {
+                self.last_forward_complaint = stamp;
+                eprintln!("observer: forwarding failed ({} records not sent so far); the journal is unaffected", forwarder.dropped);
+            }
         }
     }
 
@@ -523,7 +547,23 @@ fn serve(config: Config) -> Result<(), String> {
     if capacity < config.max_sessions {
         eprintln!("observer: max_sessions reduced from {} to {capacity} by the open-file limit", config.max_sessions);
     }
-    let log = Log { journal, limiter: Limiter::new(config.rate_limit_per_minute), capture: config.capture, line: Vec::with_capacity(1024), dropped: 0, last_complaint: 0 };
+    let forwarder = match config.forward {
+        Some(target) => {
+            eprintln!("observer: forwarding records to {target} (syslog over UDP)");
+            Some(Forwarder::new(target).map_err(|e| format!("cannot set up forwarding to {target}: {e}"))?)
+        }
+        None => None,
+    };
+    let log = Log {
+        journal,
+        limiter: Limiter::new(config.rate_limit_per_minute),
+        capture: config.capture,
+        forwarder,
+        line: Vec::with_capacity(2048),
+        dropped: 0,
+        last_complaint: 0,
+        last_forward_complaint: 0,
+    };
     let mut observer = Observer::new(listeners, log, capacity, config.timeout).map_err(|e| e.to_string())?;
     observer.run().map_err(|e| e.to_string())
 }

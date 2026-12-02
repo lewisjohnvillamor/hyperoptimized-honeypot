@@ -31,6 +31,34 @@ pub fn escape_into(out: &mut Vec<u8>, bytes: &[u8], max: usize) {
     }
 }
 
+/// Unix seconds as an RFC 3339 UTC timestamp, `YYYY-MM-DDThh:mm:ssZ`.
+pub fn rfc3339(seconds: u64) -> String {
+    // Days-to-civil conversion for the proleptic Gregorian calendar.
+    let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// Append an already-escaped journal field to `out` as the body of a JSON string.
+/// The field is printable ASCII, so only `"` and `\` need attention; `-` (empty) becomes nothing.
+pub fn json_field_into(out: &mut Vec<u8>, field: &[u8]) {
+    if field == b"-" {
+        return;
+    }
+    for &b in field {
+        if b == b'"' || b == b'\\' {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+}
+
 /// A parsed journal line. Fields borrow from the line.
 #[derive(Debug, PartialEq)]
 pub struct Record<'a> {
@@ -75,6 +103,19 @@ mod tests {
         out.clear();
         escape_into(&mut out, b"", 3);
         assert_eq!(out, b"-");
+    }
+
+    #[test]
+    fn timestamps_and_json_fields() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339(1_796_152_474), "2026-12-01T19:14:34Z");
+        let mut out = Vec::new();
+        json_field_into(&mut out, br#"GET /"a"\x09 HTTP/1.1"#);
+        assert_eq!(out, br#"GET /\"a\"\\x09 HTTP/1.1"#);
+        out.clear();
+        json_field_into(&mut out, b"-");
+        assert!(out.is_empty());
     }
 
     #[test]

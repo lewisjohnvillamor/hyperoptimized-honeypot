@@ -27,6 +27,7 @@ CONFIG FILE (one `key = value` per line, `#` starts a comment):
     timeout_seconds = 5                   lifetime of a connection
     capture = summary                     none | summary | prefix
     rate_limit_per_minute = 120           journal records per source address; 0 = unlimited
+    forward = IP:PORT                     also send each record there as syslog over UDP
     run_as = UID:GID                      identity to drop to when started as root
 ";
 
@@ -98,6 +99,7 @@ pub struct Config {
     pub timeout: Duration,
     pub capture: Capture,
     pub rate_limit_per_minute: u32,
+    pub forward: Option<SocketAddr>,
     pub run_as: Option<(u32, u32)>,
 }
 
@@ -111,6 +113,7 @@ impl Default for Config {
             timeout: Duration::from_secs(5),
             capture: Capture::Summary,
             rate_limit_per_minute: 120,
+            forward: None,
             run_as: None,
         }
     }
@@ -164,6 +167,16 @@ impl Config {
             "max_sessions" => self.max_sessions = number(value, 16, 1 << 20)? as usize,
             "timeout_seconds" => self.timeout = Duration::from_secs(number(value, 1, 3600)?),
             "rate_limit_per_minute" => self.rate_limit_per_minute = number(value, 0, u32::MAX as u64)? as u32,
+            "forward" => {
+                let target = address(value)?;
+                if target.port() == 0 || target.ip().is_unspecified() || target.ip().is_multicast() {
+                    return Err(format!("`{value}` is not a usable destination"));
+                }
+                if matches!(target.ip(), std::net::IpAddr::V4(v4) if v4.is_broadcast()) {
+                    return Err("broadcast destinations are not allowed".into());
+                }
+                self.forward = Some(target);
+            }
             "capture" => {
                 self.capture = match value {
                     "none" => Capture::None,
@@ -204,6 +217,9 @@ impl Config {
         }
         out += &format!("journal = {}\njournal_max_bytes = {}\nmax_sessions = {}\ntimeout_seconds = {}\ncapture = {}\nrate_limit_per_minute = {}\n",
             self.journal.display(), self.journal_max_bytes, self.max_sessions, self.timeout.as_secs(), self.capture.name(), self.rate_limit_per_minute);
+        if let Some(target) = self.forward {
+            out += &format!("forward = {target}\n");
+        }
         if let Some((uid, gid)) = self.run_as {
             out += &format!("run_as = {uid}:{gid}\n");
         }
@@ -264,18 +280,20 @@ mod tests {
 
     #[test]
     fn file_and_overrides() {
-        let file = "# sensor\nlisten = 0.0.0.0:2222 ssh\nlisten = [::]:8080 # web\njournal_max_bytes = 2M\ncapture = none\nrun_as = 990:990\n";
+        let file = "# sensor\nlisten = 0.0.0.0:2222 ssh\nlisten = [::]:8080 # web\njournal_max_bytes = 2M\ncapture = none\nrun_as = 990:990\nforward = 10.0.0.5:514\n";
         let Command::Check(c) = run(&["--check", "-c", "x"], file).unwrap() else { panic!() };
         assert_eq!(c.listen.len(), 2);
         assert_eq!(c.listen[0].persona, Persona::Ssh);
         assert_eq!((c.journal_max_bytes, c.capture, c.run_as), (2 << 20, Capture::None, Some((990, 990))));
+        assert_eq!(c.forward, Some("10.0.0.5:514".parse().unwrap()));
+        assert!(c.describe().contains("forward = 10.0.0.5:514"));
         let Command::Run(c) = run(&["-c", "x", "127.0.0.1:9", "j.log"], file).unwrap() else { panic!() };
         assert_eq!((c.listen.len(), c.journal), (1, PathBuf::from("j.log")));
     }
 
     #[test]
     fn rejects_mistakes() {
-        for bad in ["listen = localhost:80", "listen = 0.0.0.0:80 ftp", "colour = blue", "max_sessions = 3", "run_as = 0:0", "just words", "timeout_seconds = soon"] {
+        for bad in ["forward = 0.0.0.0:514", "forward = 255.255.255.255:514", "forward = 10.0.0.5:0", "forward = logs.example:514", "listen = localhost:80", "listen = 0.0.0.0:80 ftp", "colour = blue", "max_sessions = 3", "run_as = 0:0", "just words", "timeout_seconds = soon"] {
             let error = run(&["-c", "x"], bad).unwrap_err();
             assert!(error.contains("line 1"), "{bad}: {error}");
         }

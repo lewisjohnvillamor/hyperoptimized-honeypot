@@ -167,6 +167,8 @@ The other settings have sensible defaults. The two most worth a decision now:
 | `capture` | `summary` (default) keeps the HTTP request line, User-Agent and SSH client string. `none` keeps addresses and ports only. `prefix` also keeps the first 64 bytes of anything else, which on the telnet port means the usernames and passwords bots type. |
 | `journal_max_bytes` | `8M` (default) holds roughly 70,000 to 100,000 records per file, two files. Raise it if you want longer history. |
 
+To send a copy of every record to another machine as it happens, add `forward = COLLECTOR_IP:514`. This is strongly recommended for a public sensor; see [Forward records](../README.md#forward-records) for the format and its limits, and [Acting on detections](../README.md#acting-on-detections) for what to do with the data.
+
 Validate before applying. This prints the effective settings, or the line number of any mistake:
 
 ```sh
@@ -339,6 +341,14 @@ Work inwards:
 2. `sudo ss -ltnp | grep observer` should show each port bound to `0.0.0.0`, not `127.0.0.1`.
 3. `sudo ufw status` should list each port.
 4. Check your provider's cloud firewall or security group. This is the most common cause.
+
+### Forwarded records do not arrive
+
+1. `journalctl -u observer` should show `forwarding records to IP:PORT`. If not, the `forward` line is missing or commented out.
+2. On the collector, run `sudo tcpdump -ni any udp port 514` and make a test request to the sensor. Nothing arriving means a firewall between the two is dropping UDP; check the collector's firewall and any cloud security group.
+3. If packets arrive but your collector shows nothing, its UDP syslog input is not enabled or is bound to a different port or address.
+
+The observer cannot tell whether a UDP datagram was received, so it reports only local send failures.
 
 ### Records are missing for my own tests
 

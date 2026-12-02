@@ -137,6 +137,40 @@ def test_prefix_capture(tmp):
         assert records(journal)[0][6] == "*1\\x0d\\x0a$4\\x0d\\x0aINFO\\x0d\\x0a"
 
 
+def test_forwarding_sends_syslog_json(tmp):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as collector:
+        collector.bind(("127.0.0.1", 0))
+        collector.settimeout(3)
+        target = collector.getsockname()[1]
+        with observer(tmp, {"rate_limit_per_minute": 3, "forward": f"127.0.0.1:{target}"}) as (ports, journal, _):
+            collector.recv(4096)  # the readiness probe
+            exchange(ports[0], b'GET /"quoted"\t HTTP/1.1\r\nUser-Agent: fwd/1\r\n\r\n')
+            header, body = collector.recv(4096).decode().split(" - - - ", 1)
+            assert header.startswith("<134>1 20") and header.endswith(" sentinelpot"), header
+            event = json.loads(body)
+            assert event["src"] == "127.0.0.1" and event["dst_port"] == ports[0] and event["kind"] == "http"
+            assert event["detail"] == 'GET /"quoted"\\x09 HTTP/1.1' and event["user_agent"] == "fwd/1"
+            # The per-source budget applies to forwarding too: 3 records, one marker, then silence.
+            for _ in range(10):
+                exchange(ports[0], b"GET / HTTP/1.1\r\n\r\n")
+            kinds = []
+            collector.settimeout(.5)
+            try:
+                while True:
+                    kinds.append(json.loads(collector.recv(4096).decode().split(" - - - ", 1)[1])["kind"])
+            except socket.timeout:
+                pass
+            assert kinds.count("ratelimited") in (1, 2) and len(kinds) <= 8, kinds
+            assert len(journal.read_text().splitlines()) == len(kinds) + 2, "journal and collector must agree"
+
+
+def test_forwarding_to_dead_collector_is_harmless(tmp):
+    with observer(tmp, {"rate_limit_per_minute": 0, "forward": f"127.0.0.1:{free_port()}"}) as (ports, journal, proc):
+        for _ in range(200):
+            assert exchange(ports[0], b"GET /nobody-listening HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404")
+        assert proc.poll() is None and len(records(journal)) == 200
+
+
 def test_idle_flood_does_not_blind(tmp):
     with observer(tmp, {"rate_limit_per_minute": 0, "max_sessions": 1024}) as (ports, _, proc):
         idle = []
