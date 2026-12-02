@@ -3,3 +3,4 @@ bench/baselines/go_nethttp/baseline-go
 bench/**/Cargo.lock
 *.log
 *.previous
+__pycache__/

@@ -204,6 +204,8 @@ For a public sensor, in rough order of value:
    - Cap the size of the blocklist and expire entries automatically.
 4. **Report or share**, if you want to contribute: abuse contacts and community blocklists accept this kind of data. Check their submission rules first.
 
+This repository includes that collector-side piece for servers protected by `ufw`: [`collector/sentinelpot-blocklist`](docs/BLOCKLIST.md) turns honeypot records into temporary `ufw deny` rules, with an allowlist, a cap, automatic expiry and a dry-run mode that is on by default.
+
 What not to do:
 
 - **Do not strike back.** Scanning, exploiting or flooding a source is illegal in most places, and the source is usually someone else's compromised machine.

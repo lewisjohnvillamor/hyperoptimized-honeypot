@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""sentinelpot-blocklist - turn honeypot records into temporary ufw blocks.
+
+Runs on the servers you want to protect, not on the honeypot. It reads records
+from a sentinelpot observer and, for sources that hit the honeypot often
+enough, adds a `ufw deny from ADDRESS` rule that it removes again after a set
+time. Standard library only.
+
+    sentinelpot-blocklist --config FILE            serve: receive forwarded records over UDP
+    sentinelpot-blocklist --config FILE --journal PATH|-
+                                                   one pass over an observer journal, then exit
+    sentinelpot-blocklist --config FILE --check    validate and print the configuration
+    sentinelpot-blocklist --config FILE --list     show current blocks and when they end
+    sentinelpot-blocklist --config FILE --unblock ADDRESS
+    sentinelpot-blocklist --config FILE --flush    remove every block this tool added
+
+It starts in dry-run mode: it logs what it would block and changes nothing
+until the configuration says `dry_run = no`.
+"""
+import argparse
+import collections
+import ipaddress
+import json
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+COMMENT = "sentinelpot"
+KINDS = ("http", "tls", "ssh", "tcp", "silent", "ratelimited")
+MAX_TRACKED = 50_000  # sources remembered while below the threshold
+NEW_BLOCKS_PER_MINUTE = 30  # bounds firewall churn, and the damage a burst of bad input can do
+
+
+class ConfigError(Exception):
+    pass
+
+
+class Config:
+    def __init__(self):
+        self.listen = None            # (host, port) for UDP
+        self.sensors = []             # addresses allowed to send records
+        self.allow = []               # networks never blocked
+        self.kinds = {"http", "ssh", "tls", "tcp", "ratelimited"}
+        self.threshold = 3
+        self.window = 600
+        self.block_seconds = 24 * 3600
+        self.max_blocks = 500
+        self.dry_run = True
+        self.state = "/var/lib/sentinelpot-blocklist/state.json"
+        self.ufw = "ufw"
+
+    @staticmethod
+    def _number(value, low, high):
+        try:
+            n = int(value)
+        except ValueError:
+            raise ConfigError(f"`{value}` is not a whole number")
+        if not low <= n <= high:
+            raise ConfigError(f"{n} is outside {low}..{high}")
+        return n
+
+    def set(self, key, value):
+        if key == "listen":
+            host, _, port = value.rpartition(":")
+            try:
+                host = str(ipaddress.ip_address(host.strip("[]")))
+            except ValueError:
+                raise ConfigError(f"`{value}` is not IP:PORT")
+            self.listen = (host, self._number(port, 1, 65535))
+        elif key == "sensor":
+            try:
+                self.sensors.append(ipaddress.ip_address(value))
+            except ValueError:
+                raise ConfigError(f"`{value}` is not an IP address")
+        elif key == "allow":
+            try:
+                self.allow.append(ipaddress.ip_network(value, strict=False))
+            except ValueError:
+                raise ConfigError(f"`{value}` is not an address or CIDR network")
+        elif key == "block_kinds":
+            kinds = set(value.split())
+            if not kinds or kinds - set(KINDS):
+                raise ConfigError(f"expected some of: {' '.join(KINDS)}")
+            self.kinds = kinds
+        elif key == "threshold":
+            self.threshold = self._number(value, 1, 10_000)
+        elif key == "window_minutes":
+            self.window = 60 * self._number(value, 1, 24 * 60)
+        elif key == "block_hours":
+            self.block_seconds = 3600 * self._number(value, 1, 24 * 30)
+        elif key == "max_blocks":
+            self.max_blocks = self._number(value, 1, 5000)
+        elif key == "dry_run":
+            if value not in ("yes", "no"):
+                raise ConfigError("expected yes or no")
+            self.dry_run = value == "yes"
+        elif key == "state" and value:
+            self.state = value
+        elif key == "ufw" and value:
+            self.ufw = value
+        else:
+            raise ConfigError("unknown setting" if key not in ("state", "ufw") else "empty value")
+
+    @classmethod
+    def load(cls, path):
+        config = cls()
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            raise ConfigError(f"{path}: {e.strerror}")
+        for number, raw in enumerate(lines, 1):
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            key, sep, value = line.partition("=")
+            if not sep:
+                raise ConfigError(f"{path}: line {number}: expected `key = value`")
+            try:
+                config.set(key.strip(), value.strip())
+            except ConfigError as e:
+                raise ConfigError(f"{path}: line {number}: {key.strip()}: {e}")
+        return config
+
+    def describe(self):
+        out = []
+        if self.listen:
+            host, port = self.listen
+            out.append(f"listen = {'[' + host + ']' if ':' in host else host}:{port}")
+        out += [f"sensor = {s}" for s in self.sensors]
+        out += [f"allow = {n}" for n in self.allow]
+        out += [
+            f"block_kinds = {' '.join(k for k in KINDS if k in self.kinds)}",
+            f"threshold = {self.threshold}",
+            f"window_minutes = {self.window // 60}",
+            f"block_hours = {self.block_seconds // 3600}",
+            f"max_blocks = {self.max_blocks}",
+            f"dry_run = {'yes' if self.dry_run else 'no'}",
+            f"state = {self.state}",
+        ]
+        return "\n".join(out)
+
+    def warnings(self):
+        out = []
+        if not self.allow:
+            out.append("no `allow` entries: add the addresses you administer this server from, so they can never be blocked")
+        if self.listen and not self.sensors:
+            out.append("`listen` is set but no `sensor`: every datagram will be ignored")
+        if self.listen and not ipaddress.ip_address(self.listen[0]).is_private:
+            out.append("`listen` is a public address: UDP senders can be forged; use a private network or VPN, or --journal over SSH")
+        return out
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def local_addresses():
+    """Addresses of this machine, so it never blocks itself. Best effort."""
+    found = set()
+    try:
+        out = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            fields = line.split()
+            if len(fields) > 3 and fields[2] in ("inet", "inet6"):
+                found.add(ipaddress.ip_address(fields[3].split("/")[0]))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return found
+
+
+def parse_forwarded(datagram):
+    """(time, source, kind) from one forwarded syslog datagram, or None."""
+    try:
+        event = json.loads(datagram.decode("ascii").split(" - - - ", 1)[1])
+        return int(event["time"]), str(event["src"]), str(event["kind"])
+    except (ValueError, IndexError, KeyError, TypeError, UnicodeDecodeError):
+        return None
+
+
+def parse_journal(line):
+    """(time, source, kind) from one observer journal line, or None."""
+    fields = line.rstrip("\n").split("\t")
+    if len(fields) != 8 or not fields[0].isdigit():
+        return None
+    return int(fields[0]), fields[1], fields[4]
+
+
+class Blocklist:
+    def __init__(self, config):
+        self.config = config
+        self.blocks = {}                          # address -> expiry (unix seconds)
+        self.hits = collections.OrderedDict()     # address -> recent hit times
+        self.seen_until = 0                       # newest journal record already processed
+        self.own = local_addresses()
+        self.dirty = False
+        self.recent = collections.deque()         # times of the latest new blocks
+        self.throttled = False
+        # Dry-run decisions are kept apart, so going live starts from what ufw really holds.
+        self.path = config.state + (".dry-run" if config.dry_run else "")
+        self._load()
+
+    # -- state -----------------------------------------------------------
+    def _load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+            for address, expiry in data.get("blocks", {}).items():
+                self.blocks[str(ipaddress.ip_address(address))] = int(expiry)
+            for address, times in data.get("hits", {}).items():
+                self.hits[str(ipaddress.ip_address(address))] = [int(t) for t in times][-self.config.threshold:]
+            self.seen_until = int(data.get("seen_until", 0))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            # Refuse to guess: blocks we no longer know about would never be removed.
+            raise ConfigError(f"state file {self.path} is unreadable ({e}); fix or remove it, then run --flush")
+
+    def save(self):
+        if not self.dirty:
+            return
+        directory = os.path.dirname(self.path) or "."
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        data = {"blocks": self.blocks, "hits": self.hits, "seen_until": self.seen_until}
+        fd, temporary = tempfile.mkstemp(dir=directory, prefix=".state-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(temporary, self.path)
+        except OSError:
+            os.unlink(temporary)
+            raise
+        self.dirty = False
+
+    # -- firewall --------------------------------------------------------
+    def _ufw(self, *arguments):
+        """Run ufw without a shell. Returns True on success."""
+        if self.config.dry_run:
+            log(f"dry-run: would run ufw {' '.join(arguments)}")
+            return True
+        try:
+            result = subprocess.run([self.config.ufw, *arguments], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"ufw {' '.join(arguments)}: {e}")
+            return False
+        output = (result.stdout + result.stderr).strip()
+        if result.returncode != 0 or "ERROR" in output:
+            log(f"ufw {' '.join(arguments)} failed: {output}")
+            return False
+        return True
+
+    def _protected(self, address):
+        """Why this address must never be blocked, or None."""
+        if not address.is_global or address.is_multicast:
+            return "not a public address"
+        if address in self.own:
+            return "this machine"
+        if address in self.config.sensors:
+            return "a sensor"
+        if any(address.version == network.version and address in network for network in self.config.allow):
+            return "allowlisted"
+        return None
+
+    def block(self, address, now, reason):
+        text = str(address)
+        expiry = now + self.config.block_seconds
+        if text in self.blocks:
+            return
+        while self.recent and self.recent[0] <= now - 60:
+            self.recent.popleft()
+        if len(self.recent) >= NEW_BLOCKS_PER_MINUTE:
+            if not self.throttled:
+                log(f"more than {NEW_BLOCKS_PER_MINUTE} new blocks in a minute; holding further blocks back")
+            self.throttled = True
+            return
+        self.throttled = False
+        if len(self.blocks) >= self.config.max_blocks:
+            oldest = min(self.blocks, key=self.blocks.get)
+            self.unblock(oldest, "making room")
+            if len(self.blocks) >= self.config.max_blocks:
+                return
+        # prepend, not insert: the rule must come before any `allow`, and
+        # ufw's prepend picks the right position for IPv4 and IPv6 alike.
+        if self._ufw("prepend", "deny", "from", text, "comment", COMMENT):
+            self.blocks[text] = expiry
+            self.recent.append(now)
+            self.dirty = True
+            log(f"blocked {text} until {time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(expiry))} ({reason})")
+
+    def unblock(self, text, reason):
+        if text not in self.blocks:
+            return False
+        if self._ufw("delete", "deny", "from", text):
+            del self.blocks[text]
+            self.dirty = True
+            log(f"unblocked {text} ({reason})")
+            return True
+        return False
+
+    def expire(self, now):
+        for text in [t for t, expiry in self.blocks.items() if expiry <= now]:
+            self.unblock(text, "expired")
+        for text in [t for t, times in self.hits.items() if not times or times[-1] < now - self.config.window]:
+            del self.hits[text]
+            self.dirty = True
+
+    def flush(self):
+        for text in list(self.blocks):
+            self.unblock(text, "flush")
+        return not self.blocks
+
+    # -- decisions -------------------------------------------------------
+    def observe(self, when, source, kind, now):
+        """Count one honeypot record; block its source once the threshold is reached."""
+        if kind not in self.config.kinds or when < now - self.config.window:
+            return
+        try:
+            address = ipaddress.ip_address(source)
+        except ValueError:
+            return
+        if getattr(address, "ipv4_mapped", None):
+            address = address.ipv4_mapped
+        text = str(address)
+        if text in self.blocks or self._protected(address):
+            return
+        times = [t for t in self.hits.pop(text, []) if t >= when - self.config.window]
+        times.append(when)
+        self.dirty = True
+        if kind == "ratelimited" or len(times) >= self.config.threshold:
+            self.block(address, now, f"{len(times)} honeypot records, last kind {kind}")
+            return
+        self.hits[text] = times[-self.config.threshold:]
+        while len(self.hits) > MAX_TRACKED:
+            self.hits.popitem(last=False)
+
+
+def serve(blocklist):
+    config = blocklist.config
+    if not config.listen:
+        raise ConfigError("`listen` is not set; set it, or use --journal")
+    family = socket.AF_INET6 if ":" in config.listen[0] else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    sock.bind(config.listen)
+    sock.setblocking(False)
+    stop = []
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda *_: stop.append(True))
+    log(f"listening on {config.listen[0]}:{config.listen[1]} for {len(config.sensors)} sensor(s); "
+        f"{len(blocklist.blocks)} existing block(s); {'DRY RUN, nothing will be changed' if config.dry_run else 'live'}")
+    for warning in config.warnings():
+        log(f"warning: {warning}")
+    sensors = {str(s) for s in config.sensors}
+    ignored, housekeeping = 0, 0.0
+    while not stop:
+        try:
+            ready, _, _ = select.select([sock], [], [], 5)
+        except InterruptedError:
+            continue
+        now = int(time.time())
+        if ready:
+            for _ in range(256):
+                try:
+                    datagram, sender = sock.recvfrom(4096)
+                except BlockingIOError:
+                    break
+                origin = ipaddress.ip_address(sender[0])
+                origin = getattr(origin, "ipv4_mapped", None) or origin
+                record = parse_forwarded(datagram) if str(origin) in sensors else None
+                if record is None:
+                    ignored += 1
+                    continue
+                when, source, kind = record
+                # A sensor's clock is not trusted to backdate or postdate a record.
+                blocklist.observe(min(max(when, now - 60), now), source, kind, now)
+        if time.monotonic() - housekeeping >= 30:
+            housekeeping = time.monotonic()
+            blocklist.expire(now)
+            blocklist.save()
+            if ignored:
+                log(f"ignored {ignored} datagram(s) that were malformed or not from a configured sensor")
+                ignored = 0
+    blocklist.save()
+    log("stopped; existing blocks stay in place until they expire on the next run, or use --flush")
+
+
+def one_pass(blocklist, path):
+    now = int(time.time())
+    blocklist.expire(now)
+    stream = sys.stdin if path == "-" else open(path, encoding="utf-8", errors="replace")
+    newest, counted = blocklist.seen_until, 0
+    with stream:
+        for line in stream:
+            record = parse_journal(line)
+            if record is None or record[0] <= blocklist.seen_until or record[0] > now + 60:
+                continue
+            counted += 1
+            newest = max(newest, record[0])
+            blocklist.observe(min(record[0], now), record[1], record[2], now)
+    if newest != blocklist.seen_until:
+        blocklist.seen_until, blocklist.dirty = newest, True
+    blocklist.save()
+    log(f"processed {counted} new record(s); {len(blocklist.blocks)} block(s) in place{' (dry run)' if blocklist.config.dry_run else ''}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-c", "--config", default="/etc/sentinelpot/blocklist.conf")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--journal", metavar="PATH", help="process an observer journal (`-` for standard input) and exit")
+    action.add_argument("--check", action="store_true", help="validate and print the configuration")
+    action.add_argument("--list", action="store_true", help="show current blocks")
+    action.add_argument("--unblock", metavar="ADDRESS", help="remove one block now")
+    action.add_argument("--flush", action="store_true", help="remove every block this tool added")
+    arguments = parser.parse_args()
+    try:
+        config = Config.load(arguments.config)
+        if arguments.check:
+            print(config.describe())
+            for warning in config.warnings():
+                log(f"warning: {warning}")
+            return 0
+        blocklist = Blocklist(config)
+        if arguments.list:
+            for text, expiry in sorted(blocklist.blocks.items(), key=lambda item: item[1]):
+                print(f"{text}\tuntil {time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(expiry))}")
+            log(f"{len(blocklist.blocks)} block(s){' decided in dry-run mode; none are in ufw' if config.dry_run else ''}")
+        elif arguments.unblock:
+            text = str(ipaddress.ip_address(arguments.unblock))
+            done = blocklist.unblock(text, "requested")
+            blocklist.save()
+            if not done:
+                log(f"{text} is not blocked by this tool")
+                return 1
+        elif arguments.flush:
+            emptied = blocklist.flush()
+            blocklist.save()
+            return 0 if emptied else 1
+        elif arguments.journal:
+            one_pass(blocklist, arguments.journal)
+        else:
+            serve(blocklist)
+        return 0
+    except ConfigError as e:
+        log(f"sentinelpot-blocklist: {e}")
+        return 78  # EX_CONFIG: the service unit does not restart on this
+    except (ValueError, OSError) as e:
+        log(f"sentinelpot-blocklist: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

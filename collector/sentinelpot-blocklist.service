@@ -1,0 +1,29 @@
+[Unit]
+Description=sentinelpot blocklist (temporary ufw blocks from honeypot records)
+Documentation=https://github.com/lewisjohnvillamor/hyperoptimized-honeypot/blob/main/docs/BLOCKLIST.md
+After=network-online.target ufw.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/sentinelpot-blocklist --config /etc/sentinelpot/blocklist.conf
+Restart=always
+RestartSec=5
+# A configuration error will not fix itself; do not loop on it.
+RestartPreventExitStatus=78
+StateDirectory=sentinelpot-blocklist
+StateDirectoryMode=0700
+
+# Runs as root because changing firewall rules requires it. ufw needs to
+# write /etc/ufw and load rules into the kernel, so the sandbox is limited
+# to what does not interfere with that.
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryMax=128M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target
