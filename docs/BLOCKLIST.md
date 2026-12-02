@@ -41,6 +41,12 @@ It will not help if your server sits behind a load balancer, CDN or reverse prox
 On the server to protect, from a checkout or a copy of the `collector/` directory:
 
 ```sh
+sudo apt install ./sentinelpot-blocklist_*_all.deb   # Debian or Ubuntu, from the releases page
+```
+
+Or, from a checkout or a copy of the `collector/` directory:
+
+```sh
 sudo collector/install.sh
 ```
 
@@ -161,7 +167,7 @@ Dry-run decisions are kept in a separate state file, so going live starts from a
 | Remove every block this tool made | `sudo sentinelpot-blocklist --flush` |
 | Why something was blocked | `journalctl -u sentinelpot-blocklist \| grep 203.0.113.9` |
 | Change settings | Edit `/etc/sentinelpot/blocklist.conf`, `sentinelpot-blocklist --check`, restart the service |
-| Remove the tool | `sudo collector/install.sh --uninstall` (flushes its rules first) |
+| Remove the tool | `sudo apt remove sentinelpot-blocklist`, or `sudo collector/install.sh --uninstall`; either flushes its rules first |
 
 If you are locked out: log in through your provider's console and run `sudo sentinelpot-blocklist --flush`, or `sudo ufw status numbered` and `sudo ufw delete N` for the rule.
 

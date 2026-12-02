@@ -53,3 +53,24 @@ jobs:
           sleep 10
           cat sensor.log
           grep -q 'connections_total=20 ' sensor.log
+  packages:
+    # A fresh runner has systemd running, so the services are started for real here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - name: Build Debian packages
+        run: |
+          scripts/package-deb.sh x86_64-unknown-linux-musl
+          scripts/package-deb.sh aarch64-unknown-linux-musl
+          (cd dist && sha256sum -c *.sha256)
+      - name: Lint packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q lintian >/dev/null
+          lintian --fail-on error --tag-display-limit 0 dist/*.deb
+      - name: Install, run under systemd, upgrade and purge
+        run: sudo tests/deb_test.sh

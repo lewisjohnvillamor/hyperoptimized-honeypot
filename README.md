@@ -51,7 +51,24 @@ Run this as an ordinary user. Started as root, the observer switches to an unpri
 
 New to this? Follow the step-by-step [walkthrough](docs/WALKTHROUGH.md), which goes from a fresh VPS to reading your first results.
 
-Needs Linux with systemd. The simplest route is a release archive, which contains static binaries for x86_64 or ARM64 and needs nothing else on the server:
+Needs Linux with systemd.
+
+**Debian and Ubuntu:** install the package from the [releases page](https://github.com/lewisjohnvillamor/hyperoptimized-honeypot/releases). `apt` resolves everything it needs, and upgrades and removal work like any other package:
+
+```sh
+curl -LO https://github.com/lewisjohnvillamor/hyperoptimized-honeypot/releases/latest/download/sentinelpot_VERSION-1_amd64.deb
+sudo apt install ./sentinelpot_*_amd64.deb          # arm64 for ARM servers
+```
+
+| Package | Install it on | Contains |
+|---|---|---|
+| `sentinelpot` | the sensor | `observer`, `observer-status`, the systemd unit, `/etc/sentinelpot/observer.conf` |
+| `sentinelpot-alert` | the machine that should raise alerts | `sentinelpot-alert` and its unit; needs `python3` |
+| `sentinelpot-blocklist` | servers to protect with `ufw` | `sentinelpot-blocklist` and its unit; needs `python3` and `ufw` |
+
+Installing never starts a service or exposes a port. Your edits to files in `/etc/sentinelpot` are kept across upgrades, an upgrade restarts a service that is enabled and running, and `sudo apt purge sentinelpot` removes everything including the journal. If you used `install.sh` before, run `sudo ./install.sh --uninstall` first: its copies in `/usr/local` and `/etc/systemd/system` would take precedence over the package's.
+
+**Any other Linux with systemd:** the simplest route is a release archive, which contains static binaries for x86_64 or ARM64 and needs nothing else on the server:
 
 ```sh
 curl -LO https://github.com/lewisjohnvillamor/hyperoptimized-honeypot/releases/latest/download/sentinelpot-VERSION-x86_64-linux.tar.gz
@@ -342,7 +359,9 @@ python3 tests/alert_test.py          # alert collector, including observer-to-we
 
 The integration tests cover each persona, journal escaping, capture levels, an idle-connection flood, rate limiting, rotation, forwarding to a live and to a dead collector, configuration errors and, when run as root, the privilege drop.
 
-Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.3.0 && git push origin v0.3.0`). The release workflow tests, packages both architectures and attaches the archives and checksums.
+Build the Debian packages locally with `scripts/package-deb.sh` (add `aarch64-unknown-linux-musl` for ARM); they land in `dist/`. `sudo tests/deb_test.sh` installs, exercises and purges them, and on a machine with systemd running also starts the services and checks their sandboxing. Run it only on a disposable machine.
+
+Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.3.0 && git push origin v0.3.0`). The release workflow tests, builds the archives and Debian packages for both architectures, installs and runs the packages under systemd, and attaches everything with checksums.
 
 `cargo build --release --features uring` also builds `sentinelpot-uring`, an experimental io_uring sensor that only counts connections. It is not installed and is the only code that uses the optional `io-uring` crate.
 

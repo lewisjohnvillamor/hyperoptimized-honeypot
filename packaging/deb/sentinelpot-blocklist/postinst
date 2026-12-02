@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        # On upgrade, restart the service if it is running, so it uses the new version.
+        # deb-systemd-invoke honours policy-rc.d, so containers and chroots are left alone.
+        if [ -n "$2" ]; then
+            deb-systemd-invoke try-restart sentinelpot-blocklist.service || echo "sentinelpot-blocklist: failed to restart; see: journalctl -u sentinelpot-blocklist" >&2
+        fi
+    fi
+    if [ -z "$2" ]; then
+        cat <<'TEXT'
+
+sentinelpot-blocklist installed in dry-run mode; nothing is running and ufw
+is untouched.
+
+  1. Edit    /etc/sentinelpot/blocklist.conf  (add your own addresses under 'allow' first)
+  2. Check   sudo sentinelpot-blocklist --check
+  3. Start   sudo systemctl enable --now sentinelpot-blocklist
+  4. Go live after a few days: set 'dry_run = no', then restart the service
+
+Guide: /usr/share/doc/sentinelpot-blocklist/BLOCKLIST.md
+TEXT
+    fi
+fi
+exit 0

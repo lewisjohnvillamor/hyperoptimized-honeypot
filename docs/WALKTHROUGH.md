@@ -33,7 +33,17 @@ Any systemd from 247 onward (Debian 11, Ubuntu 22.04 or newer) supports every op
 
 Pick one of the routes.
 
-### Quickest: a release archive
+### Quickest: the Debian package
+
+On Debian or Ubuntu, download `sentinelpot_VERSION-1_amd64.deb` (or `_arm64.deb`) from the [releases page](https://github.com/lewisjohnvillamor/hyperoptimized-honeypot/releases), check it against its `.sha256`, then:
+
+```sh
+sudo apt install ./sentinelpot_*.deb
+```
+
+It installs exactly what the table further down lists, under `/usr/bin` instead of `/usr/local/bin`, and does not start anything. Continue at [step 3](#3-test-it-on-loopback).
+
+### Also quick: a release archive
 
 No compiler or toolchain needed. Download the archive for your server's architecture (`x86_64` or `aarch64`) from the [releases page](https://github.com/lewisjohnvillamor/hyperoptimized-honeypot/releases), check it against the published `.sha256`, then:
 

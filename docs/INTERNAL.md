@@ -65,7 +65,7 @@ sudo cat /etc/sentinelpot/forward.key        # you will paste this on the alert 
 On any always-on Linux host your sensors can reach (it can be the sensor itself; then use `127.0.0.1` for both addresses):
 
 ```sh
-sudo collector/install-alert.sh
+sudo apt install ./sentinelpot-alert_*_all.deb     # from the releases page; or: sudo collector/install-alert.sh
 sudo sh -c 'umask 077; cat > /etc/sentinelpot/forward.key'      # paste the sensor's key, Enter, Ctrl-D
 sudo nano /etc/sentinelpot/alert.conf
 ```

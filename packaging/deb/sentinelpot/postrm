@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+if [ "$1" = purge ]; then
+    # The journal. With DynamicUser, systemd keeps it under /var/lib/private.
+    rm -rf /var/lib/sentinelpot /var/lib/private/sentinelpot
+    # The key is shared with sentinelpot-alert when both are on one machine.
+    if [ ! -e /usr/sbin/sentinelpot-alert ]; then
+        rm -f /etc/sentinelpot/forward.key
+    fi
+    rmdir /etc/sentinelpot 2>/dev/null || true
+fi
+exit 0
