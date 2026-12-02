@@ -63,7 +63,7 @@ Never use plain UDP across the internet: anyone who learns the port could forge 
 
 ```ini
 forward = 203.0.113.20:5514
-forward_key_file = /run/credentials/observer.service/forward.key
+forward_key_file = /etc/sentinelpot/forward.key
 ```
 
 ```sh

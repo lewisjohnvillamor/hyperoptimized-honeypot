@@ -3,6 +3,8 @@ name = "sentinelpot"
 version = "0.2.0"
 edition = "2021"
 description = "Lightweight low-interaction TCP/HTTP honeypot sensor"
+license = "Apache-2.0"
+repository = "https://github.com/lewisjohnvillamor/hyperoptimized-honeypot"
 
 [features]
 # The default build depends on libc only. `uring` adds the experimental

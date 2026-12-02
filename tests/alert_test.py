@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Tests for collector/sentinelpot-alert, with a local HTTP server standing in for the chat webhook.
+
+    cargo build --release --bins && python3 tests/alert_test.py
+"""
+import hashlib
+import hmac
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+TOOL = str(ROOT / "collector/sentinelpot-alert")
+OBSERVER = str(pathlib.Path(os.environ.get("OBSERVER_BIN_DIR", ROOT / "target/release")) / "observer")
+
+sys.dont_write_bytecode = True
+_loader = importlib.machinery.SourceFileLoader("alert", TOOL)
+alert = importlib.util.module_from_spec(importlib.util.spec_from_loader("alert", _loader))
+_loader.exec_module(alert)
+
+
+class Webhook:
+    """Collects the JSON documents posted to it."""
+    def __init__(self, status=200):
+        received = self.received = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(status)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/hook/SECRET-TOKEN"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def wait(self, count, seconds=5):
+        deadline = time.monotonic() + seconds
+        while len(self.received) < count and time.monotonic() < deadline:
+            time.sleep(.05)
+        return self.received
+
+    def close(self):
+        self.server.shutdown()
+
+
+def free_udp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def write_conf(tmp, **settings):
+    lines = []
+    for key, value in settings.items():
+        lines += [f"{key} = {v}" for v in (value if isinstance(value, list) else [value])]
+    conf = pathlib.Path(tmp) / "alert.conf"
+    conf.write_text("\n".join(lines) + "\n")
+    return conf
+
+
+def record(src="10.20.30.40", port=445, kind="silent", detail="", agent="", when=None):
+    return {"time": when or int(time.time()), "src": src, "src_port": 50000, "dst_port": port, "kind": kind, "bytes": len(detail), "detail": detail, "user_agent": agent}
+
+
+def alerter(tmp, hook, **settings):
+    return alert.Alerter(alert.Config.load(str(write_conf(tmp, webhook=hook.url, name="office-lan", **settings))))
+
+
+def test_first_hit_alerts_and_repeats_are_summarised(tmp):
+    hook = Webhook()
+    a = alerter(tmp, hook, quiet_minutes=30)
+    a.observe(record(port=445), "10.0.9.9", 1000)
+    assert len(hook.received) == 1
+    first = hook.received[0]
+    assert "HONEYPOT HIT on office-lan" in first["text"] and "10.20.30.40 connected and sent nothing on port 445 of sensor 10.0.9.9" in first["text"]
+    assert first["sentinelpot"]["event"] == "hit" and first["sentinelpot"]["src"] == "10.20.30.40"
+    for port in (3389, 22, 445):
+        a.observe(record(port=port), "10.0.9.9", 1100)
+    a.housekeeping(1200)
+    assert len(hook.received) == 1, "the same source stays quiet inside the quiet period"
+    a.housekeeping(1000 + 30 * 60)
+    assert len(hook.received) == 2 and "3 more connection(s)" in hook.received[1]["text"] and "ports 22, 445, 3389" in hook.received[1]["text"]
+    a.observe(record(), "10.0.9.9", 1000 + 31 * 60)
+    assert len(hook.received) == 3, "after the quiet period a new hit alerts again"
+    a.observe(record(src="10.20.30.41"), "10.0.9.9", 1000 + 31 * 60)
+    assert len(hook.received) == 4, "a different source is not held back by the first one's quiet period"
+    hook.close()
+
+
+def test_ignore_list_and_kinds(tmp):
+    hook = Webhook()
+    a = alerter(tmp, hook, ignore=["10.20.30.0/24", "fd00::/8"], alert_kinds="http ssh")
+    a.observe(record(src="10.20.30.40", kind="http"), "s", 1000)   # the vulnerability scanner
+    a.observe(record(src="fd00::1", kind="http"), "s", 1000)
+    a.observe(record(src="10.9.9.9", kind="silent"), "s", 1000)    # kind not selected
+    assert hook.received == []
+    a.observe(record(src="10.9.9.9", kind="ssh", detail="SSH-2.0-libssh"), "s", 1000)
+    assert len(hook.received) == 1 and "spoke ssh" in hook.received[0]["text"] and "sent: SSH-2.0-libssh" in hook.received[0]["text"]
+    hook.close()
+
+
+def test_hourly_cap_holds_back_and_reports(tmp):
+    hook = Webhook()
+    a = alerter(tmp, hook, max_alerts_per_hour=3)
+    for i in range(50):
+        a.observe(record(src=f"10.1.1.{i + 1}"), "s", 1000)
+    assert len(hook.received) == 3
+    a.housekeeping(1010)
+    assert len(hook.received) == 3, "still inside the hour: nothing more"
+    a.housekeeping(1000 + 3601)
+    assert len(hook.received) == 4 and "47 alert(s)" in hook.received[3]["text"] and "held back" in hook.received[3]["text"]
+    hook.close()
+
+
+def test_attacker_text_cannot_inject_chat_markup(tmp):
+    hook = Webhook()
+    a = alerter(tmp, hook)
+    a.observe(record(kind="http", detail="GET /<!channel> <https://evil.example|click> `x` @here HTTP/1.1", agent="<script>&"), "s", 1000)
+    text = hook.received[0]["text"]
+    assert "<" not in text and ">" not in text and "`" not in text and "@here" not in text, text
+    assert "&lt;!channel&gt;" in text and "&lt;script&gt;&amp;" in text
+    assert hook.received[0]["sentinelpot"]["detail"].startswith("GET /<!channel>"), "the structured copy keeps the original"
+    hook.close()
+
+
+def test_command_receives_json_on_stdin(tmp):
+    out = pathlib.Path(tmp) / "alert.json"
+    script = pathlib.Path(tmp) / "notify"
+    script.write_text(f'#!/bin/sh\n[ "$#" -eq 0 ] || exit 9\ncat > "{out}"\n')
+    script.chmod(0o755)
+    a = alert.Alerter(alert.Config.load(str(write_conf(tmp, command=script))))
+    a.observe(record(kind="http", detail="GET /; rm -rf / HTTP/1.1"), "10.0.9.9", 1000)
+    document = json.loads(out.read_text())
+    assert document["sentinelpot"]["detail"] == "GET /; rm -rf / HTTP/1.1" and document["sentinelpot"]["sensor"] == "10.0.9.9"
+
+
+def test_failed_delivery_is_reported_without_leaking_the_url(tmp):
+    hook = Webhook(status=500)
+    conf = write_conf(tmp, webhook=hook.url)
+    result = subprocess.run([sys.executable, TOOL, "-c", str(conf), "--test"], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1 and "could not be delivered" in result.stderr and "SECRET-TOKEN" not in result.stderr, result.stderr
+    hook.close()
+
+
+def test_check_and_configuration_errors(tmp):
+    hook = Webhook()
+    conf = write_conf(tmp, webhook=hook.url + "#frag", listen="10.0.0.5:5515", sensor="10.0.0.9")
+    checked = subprocess.run([sys.executable, TOOL, "-c", str(conf), "--check"], capture_output=True, text=True)
+    assert checked.returncode == 0 and "SECRET-TOKEN" not in checked.stdout and "webhook = http://127.0.0.1" in checked.stdout
+    assert "plain http" in checked.stderr
+    tested = subprocess.run([sys.executable, TOOL, "-c", str(conf), "--test"], capture_output=True, text=True, timeout=30)
+    assert tested.returncode == 0 and hook.wait(1)[0]["sentinelpot"] == {"event": "test"}
+    for bad in ("", "listen = 10.0.0.5:5515", "webhook = ftp://x", "webhook = https://x\ncolour = blue", "command = notify.sh", "webhook = https://x\nquiet_minutes = 0"):
+        conf.write_text(bad + "\n")
+        result = subprocess.run([sys.executable, TOOL, "-c", str(conf), "--check"], capture_output=True, text=True)
+        assert result.returncode == 78, (bad, result.stderr)
+    hook.close()
+
+
+def test_daemon_accepts_only_signed_records(tmp):
+    hook = Webhook()
+    key = b"a" * 40
+    (pathlib.Path(tmp) / "forward.key").write_bytes(key)
+    port = free_udp_port()
+    conf = write_conf(tmp, webhook=hook.url, listen=f"127.0.0.1:{port}", sensor="127.0.0.1", key_file=pathlib.Path(tmp) / "forward.key")
+    daemon = subprocess.Popen([sys.executable, TOOL, "-c", str(conf)], stderr=subprocess.PIPE, text=True)
+
+    def message(source, signing_key, age=0):
+        body = json.dumps(record(src=source, when=int(time.time()) - age)).encode()
+        if signing_key is None:
+            return b"<134>1 t host sentinelpot - - - " + body
+        return b'<134>1 t host sentinelpot - - [sentinelpot@32473 mac="' + hmac.new(signing_key, body, hashlib.sha256).hexdigest().encode() + b'"] ' + body
+    try:
+        time.sleep(1)
+        assert daemon.poll() is None, daemon.stderr.read()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            target = ("127.0.0.1", port)
+            for forged in (message("10.6.6.6", None), message("10.6.6.6", b"b" * 40), message("10.6.6.6", key, age=3600), b"junk", message("10.6.6.6", key)[:-4]):
+                sender.sendto(forged, target)
+            time.sleep(.5)
+            assert hook.received == [], "forged, stale and malformed records must not alert"
+            sender.sendto(message("10.7.7.7", key), target)
+        assert hook.wait(1) and hook.received[0]["sentinelpot"]["src"] == "10.7.7.7"
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=10)
+        errors = daemon.stderr.read()
+        daemon.stderr.close()
+        hook.close()
+    assert "Traceback" not in errors and "SECRET-TOKEN" not in errors, errors
+
+
+def test_real_observer_to_alert(tmp):
+    """The whole chain: a connection to the observer becomes a webhook post."""
+    tmp = pathlib.Path(tmp)
+    hook = Webhook()
+    key = tmp / "forward.key"
+    key.write_text("f" * 64 + "\n")
+    key.chmod(0o600)
+    udp = free_udp_port()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        tcp = s.getsockname()[1]
+    journal_dir = tmp / "j"
+    journal_dir.mkdir()
+    if os.geteuid() == 0:
+        os.chmod(tmp, 0o755)
+        os.chown(journal_dir, 65534, 65534)
+    (tmp / "observer.conf").write_text(f"listen = 127.0.0.1:{tcp} raw\njournal = {journal_dir}/events.log\nforward = 127.0.0.1:{udp}\nforward_key_file = {key}\n")
+    conf = write_conf(tmp, webhook=hook.url, listen=f"127.0.0.1:{udp}", sensor="127.0.0.1", key_file=key, name="e2e")
+    daemon = subprocess.Popen([sys.executable, TOOL, "-c", str(conf)], stderr=subprocess.DEVNULL)
+    observer = subprocess.Popen([OBSERVER, "--config", str(tmp / "observer.conf")], stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1)
+        assert daemon.poll() is None and observer.poll() is None
+        with socket.create_connection(("127.0.0.1", tcp), timeout=3) as s:
+            s.sendall(b"\x00\x00\x00\x85\xffSMBr")     # what a lateral-movement probe on a file-share port might send
+        received = hook.wait(1)
+        assert received and "HONEYPOT HIT on e2e" in received[0]["text"] and f"on port {tcp}" in received[0]["text"], received
+        assert received[0]["sentinelpot"]["kind"] == "tcp"
+    finally:
+        for proc in (observer, daemon):
+            proc.terminate()
+            proc.wait(timeout=10)
+        hook.close()
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for test in tests:
+        print(test.__name__, flush=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            test(tmp)
+    print(f"alert tests passed ({len(tests)})")

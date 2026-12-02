@@ -17,10 +17,12 @@ jobs:
         run: cargo test --release --locked
       - name: Observer integration tests
         run: python3 tests/observer_smoke.py
-      - name: Blocklist collector tests
+      - name: Collector tests (blocklist and alert)
         run: |
           python3 tests/blocklist_test.py
+          python3 tests/alert_test.py
           DESTDIR="$PWD/collector-stage" collector/install.sh
+          DESTDIR="$PWD/collector-stage" collector/install-alert.sh
       - name: Static build and integration tests
         run: |
           cargo build --release --locked --target x86_64-unknown-linux-musl --bin observer --bin status

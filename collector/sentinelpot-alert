@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""sentinelpot-alert - tell a person when something touches a honeypot.
+
+For sensors placed inside a network, where nothing legitimate should ever
+connect: every record is worth a look. Receives records from sentinelpot
+observers and posts an alert to a webhook (Slack, Mattermost, Teams workflow,
+or anything that accepts JSON) and/or runs a command of yours. Standard
+library only.
+
+    sentinelpot-alert --config FILE              serve: receive forwarded records over UDP
+    sentinelpot-alert --config FILE --check      validate and print the configuration
+    sentinelpot-alert --config FILE --test       send one test alert and exit
+
+Alerts are grouped: the first connection from a source alerts at once, further
+ones from the same source are counted and reported together when the quiet
+period ends, and an hourly cap stops a scan from flooding the channel.
+"""
+import argparse
+import collections
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+KINDS = ("http", "tls", "ssh", "tcp", "silent", "ratelimited")
+MAX_CLOCK_SKEW = 120
+MAX_SOURCES = 10_000
+SIGNED = b' sentinelpot - - [sentinelpot@32473 mac="'
+UNSIGNED = b" sentinelpot - - - "
+
+
+class ConfigError(Exception):
+    pass
+
+
+class Config:
+    def __init__(self):
+        self.listen = None
+        self.sensors = []
+        self.key_file = None
+        self.key = None
+        self.webhook = None
+        self.command = None
+        self.name = socket.gethostname()
+        self.kinds = set(KINDS)
+        self.ignore = []
+        self.quiet = 30 * 60
+        self.hourly = 20
+
+    @staticmethod
+    def _number(value, low, high):
+        try:
+            n = int(value)
+        except ValueError:
+            raise ConfigError(f"`{value}` is not a whole number")
+        if not low <= n <= high:
+            raise ConfigError(f"{n} is outside {low}..{high}")
+        return n
+
+    def set(self, key, value):
+        if key == "listen":
+            host, _, port = value.rpartition(":")
+            try:
+                host = str(ipaddress.ip_address(host.strip("[]")))
+            except ValueError:
+                raise ConfigError(f"`{value}` is not IP:PORT")
+            self.listen = (host, self._number(port, 1, 65535))
+        elif key == "sensor":
+            try:
+                self.sensors.append(ipaddress.ip_address(value))
+            except ValueError:
+                raise ConfigError(f"`{value}` is not an IP address")
+        elif key == "ignore":
+            try:
+                self.ignore.append(ipaddress.ip_network(value, strict=False))
+            except ValueError:
+                raise ConfigError(f"`{value}` is not an address or CIDR network")
+        elif key == "webhook":
+            if not value.startswith(("https://", "http://")) or any(c.isspace() for c in value):
+                raise ConfigError("expected an http(s) URL")
+            self.webhook = value
+        elif key == "command" and value.startswith("/"):
+            self.command = value
+        elif key == "command":
+            raise ConfigError("expected the absolute path of a program")
+        elif key == "key_file" and value:
+            self.key_file = value
+        elif key == "name" and value:
+            self.name = value[:64]
+        elif key == "alert_kinds":
+            kinds = set(value.split())
+            if not kinds or kinds - set(KINDS):
+                raise ConfigError(f"expected some of: {' '.join(KINDS)}")
+            self.kinds = kinds
+        elif key == "quiet_minutes":
+            self.quiet = 60 * self._number(value, 1, 24 * 60)
+        elif key == "max_alerts_per_hour":
+            self.hourly = self._number(value, 1, 1000)
+        else:
+            raise ConfigError("empty value" if key in ("key_file", "name") else "unknown setting")
+
+    @classmethod
+    def load(cls, path):
+        config = cls()
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            raise ConfigError(f"{path}: {e.strerror}")
+        for number, raw in enumerate(lines, 1):
+            # A `#` starts a comment only at the start of a line or after a space, so URLs may contain one.
+            line = raw.strip()
+            if line.startswith("#"):
+                continue
+            line = line.split(" #", 1)[0].strip()
+            if not line:
+                continue
+            key, sep, value = line.partition("=")
+            if not sep:
+                raise ConfigError(f"{path}: line {number}: expected `key = value`")
+            try:
+                config.set(key.strip(), value.strip())
+            except ConfigError as e:
+                raise ConfigError(f"{path}: line {number}: {key.strip()}: {e}")
+        if config.key_file:
+            # Root-only on disk. Under systemd the service is unprivileged and reads the
+            # copy systemd provides as a credential of the same name instead.
+            candidates = [config.key_file]
+            if os.environ.get("CREDENTIALS_DIRECTORY"):
+                candidates.append(os.path.join(os.environ["CREDENTIALS_DIRECTORY"], os.path.basename(config.key_file)))
+            for candidate in candidates:
+                try:
+                    with open(candidate, "rb") as f:
+                        config.key = f.read(8192).strip()
+                    break
+                except OSError as e:
+                    error = e
+            else:
+                raise ConfigError(f"key_file {config.key_file}: {error.strerror}")
+            if not 32 <= len(config.key) <= 4096:
+                raise ConfigError(f"key_file {config.key_file} must hold 32 to 4096 characters, found {len(config.key)}")
+        if not config.webhook and not config.command:
+            raise ConfigError(f"{path}: set `webhook`, `command`, or both; otherwise alerts go nowhere")
+        return config
+
+    def describe(self):
+        out = [f"name = {self.name}"]
+        if self.listen:
+            host, port = self.listen
+            out.append(f"listen = {'[' + host + ']' if ':' in host else host}:{port}")
+        out += [f"sensor = {s}" for s in self.sensors]
+        if self.key_file:
+            out.append(f"key_file = {self.key_file}")
+        if self.webhook:
+            # The URL is itself a secret for most chat services; show only where it points.
+            out.append(f"webhook = {self.webhook.split('/', 3)[0]}//{self.webhook.split('/', 3)[2]}/...")
+        if self.command:
+            out.append(f"command = {self.command}")
+        out += [f"ignore = {n}" for n in self.ignore]
+        out += [f"alert_kinds = {' '.join(k for k in KINDS if k in self.kinds)}", f"quiet_minutes = {self.quiet // 60}", f"max_alerts_per_hour = {self.hourly}"]
+        return "\n".join(out)
+
+    def warnings(self):
+        out = []
+        if self.listen and not self.sensors:
+            out.append("`listen` is set but no `sensor`: every datagram will be ignored")
+        address = ipaddress.ip_address(self.listen[0]) if self.listen else None
+        if address and not self.key and (address.is_unspecified or not address.is_private):
+            out.append("no `key_file` and `listen` is not a private address: forged records could raise false alerts")
+        if self.webhook and self.webhook.startswith("http://"):
+            out.append("`webhook` is plain http: alert contents and the URL travel unencrypted")
+        return out
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def parse_forwarded(datagram, key=None):
+    """The record as a dict plus its mac (None when unsigned), or None if unacceptable.
+
+    With a key, the datagram must carry a valid HMAC-SHA256 of its JSON body.
+    """
+    try:
+        mac = None
+        if key is not None:
+            header, body = datagram.split(b'"] ', 1)
+            mac = header.split(SIGNED, 1)[1]
+            if not hmac.compare_digest(mac, hmac.new(key, body, hashlib.sha256).hexdigest().encode()):
+                return None
+        else:
+            body = datagram.split(UNSIGNED, 1)[1]
+        event = json.loads(body.decode("ascii"))
+        record = {
+            "time": int(event["time"]),
+            "src": str(ipaddress.ip_address(str(event["src"]))),
+            "src_port": int(event["src_port"]),
+            "dst_port": int(event["dst_port"]),
+            "kind": str(event["kind"]),
+            "bytes": int(event["bytes"]),
+            "detail": str(event.get("detail", ""))[:1100],
+            "user_agent": str(event.get("user_agent", ""))[:700],
+        }
+        return (record, mac) if record["kind"] in KINDS else None
+    except (ValueError, IndexError, KeyError, TypeError, UnicodeDecodeError):
+        return None
+
+
+def plain(text):
+    """Neutralise chat markup in attacker-controlled text: mentions, links, formatting."""
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return text.replace("`", "'").replace("@", "@​")
+
+
+def stamp(seconds):
+    return time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(seconds))
+
+
+class Alerter:
+    def __init__(self, config):
+        self.config = config
+        self.sources = collections.OrderedDict()   # src -> {"alerted": t, "more": n, "ports": set, "last": record}
+        self.sent = collections.deque()            # times of alerts in the last hour
+        self.withheld = 0
+        self.failed = 0
+
+    def deliver(self, text, payload):
+        """Send one alert everywhere configured. Returns True if at least one route worked."""
+        delivered = False
+        document = {"text": text, "sentinelpot": payload}
+        if self.config.webhook:
+            request = urllib.request.Request(self.config.webhook, data=json.dumps(document).encode(), headers={"Content-Type": "application/json", "User-Agent": "sentinelpot-alert"})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    delivered = 200 <= response.status < 300
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                # Never log the URL: for chat webhooks it is the credential.
+                log(f"webhook delivery failed: {getattr(e, 'reason', e)}")
+        if self.config.command:
+            try:
+                # No shell, no arguments from the record: the alert arrives as JSON on standard input.
+                result = subprocess.run([self.config.command], input=json.dumps(document), text=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                if result.returncode == 0:
+                    delivered = True
+                else:
+                    log(f"command exited with {result.returncode}: {result.stderr.strip()[:200]}")
+            except (OSError, subprocess.SubprocessError) as e:
+                log(f"command failed: {e}")
+        self.failed += not delivered
+        return delivered
+
+    def _room(self, now):
+        while self.sent and self.sent[0] <= now - 3600:
+            self.sent.popleft()
+        return len(self.sent) < self.config.hourly
+
+    def _budget(self, now):
+        if self._room(now):
+            self.sent.append(now)
+            return True
+        self.withheld += 1
+        return False
+
+    def observe(self, record, sensor, now):
+        if record["kind"] not in self.config.kinds:
+            return
+        address = ipaddress.ip_address(record["src"])
+        if any(address.version == n.version and address in n for n in self.config.ignore):
+            return
+        entry = self.sources.get(record["src"])
+        if entry and now - entry["alerted"] < self.config.quiet:
+            entry["more"] += 1
+            entry["ports"].add(record["dst_port"])
+            entry["last"] = record
+            return
+        if not self._budget(now):
+            return
+        self.sources[record["src"]] = {"alerted": now, "more": 0, "ports": {record["dst_port"]}, "last": record, "sensor": sensor}
+        self.sources.move_to_end(record["src"])
+        while len(self.sources) > MAX_SOURCES:
+            self.sources.popitem(last=False)
+        what = {"silent": "connected and sent nothing", "ratelimited": "is flooding the sensor"}.get(record["kind"], f"spoke {record['kind']}")
+        lines = [f"HONEYPOT HIT on {plain(self.config.name)}",
+                 f"{record['src']} {what} on port {record['dst_port']} of sensor {sensor} at {stamp(record['time'])}"]
+        if record["detail"]:
+            lines.append(f"sent: {plain(record['detail'][:300])}")
+        if record["user_agent"]:
+            lines.append(f"user agent: {plain(record['user_agent'][:200])}")
+        lines.append("Nothing legitimate connects to this address. Find out what that machine is doing.")
+        self.deliver("\n".join(lines), {"event": "hit", "sensor": sensor, **record})
+
+    def housekeeping(self, now):
+        """Report what happened during finished quiet periods, and anything the hourly cap held back."""
+        for source, entry in list(self.sources.items()):
+            if now - entry["alerted"] < self.config.quiet:
+                continue
+            del self.sources[source]
+            if entry["more"] and self._budget(now):
+                ports = ", ".join(str(p) for p in sorted(entry["ports"])[:20])
+                text = (f"HONEYPOT FOLLOW-UP: {source} kept going on {plain(self.config.name)}: {entry['more']} more connection(s) "
+                        f"in the last {self.config.quiet // 60} min, ports {ports}")
+                self.deliver(text, {"event": "summary", "sensor": entry["sensor"], "src": source, "more": entry["more"], "ports": sorted(entry["ports"])})
+        if self.withheld and self._room(now):
+            held, self.withheld = self.withheld, 0
+            self.sent.append(now)
+            self.deliver(f"HONEYPOT NOTICE: {held} alert(s) on {plain(self.config.name)} were held back by the limit of "
+                         f"{self.config.hourly} per hour. Check the sensor journal for the full picture.", {"event": "withheld", "count": held})
+
+
+def serve(config):
+    if not config.listen:
+        raise ConfigError("`listen` is not set")
+    family = socket.AF_INET6 if ":" in config.listen[0] else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    sock.bind(config.listen)
+    sock.setblocking(False)
+    stop = []
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda *_: stop.append(True))
+    log(f"listening on {config.listen[0]}:{config.listen[1]} for {len(config.sensors)} sensor(s), "
+        f"{'signed records only' if config.key else 'UNSIGNED records'}")
+    for warning in config.warnings():
+        log(f"warning: {warning}")
+    alerter = Alerter(config)
+    sensors = {str(s) for s in config.sensors}
+    ignored, last, replayed = 0, 0.0, {}
+    while not stop:
+        ready, _, _ = select.select([sock], [], [], 5)
+        now = int(time.time())
+        if ready:
+            for _ in range(256):
+                try:
+                    datagram, sender = sock.recvfrom(4096)
+                except BlockingIOError:
+                    break
+                origin = ipaddress.ip_address(sender[0])
+                origin = str(getattr(origin, "ipv4_mapped", None) or origin)
+                parsed = parse_forwarded(datagram, config.key) if origin in sensors else None
+                if parsed is None:
+                    ignored += 1
+                    continue
+                record, mac = parsed
+                if mac is not None:
+                    if abs(record["time"] - now) > MAX_CLOCK_SKEW or mac in replayed:
+                        ignored += 1
+                        continue
+                    replayed[mac] = record["time"]
+                else:
+                    record["time"] = now
+                alerter.observe(record, origin, now)
+        if time.monotonic() - last >= 15:
+            last = time.monotonic()
+            alerter.housekeeping(now)
+            for mac in [m for m, when in replayed.items() if when < now - MAX_CLOCK_SKEW]:
+                del replayed[mac]
+            if ignored:
+                log(f"ignored {ignored} datagram(s): malformed, not from a configured sensor, unsigned or badly signed, stale or repeated")
+                ignored = 0
+    log("stopped")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-c", "--config", default="/etc/sentinelpot/alert.conf")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true", help="validate and print the configuration")
+    action.add_argument("--test", action="store_true", help="send one test alert and exit")
+    arguments = parser.parse_args()
+    try:
+        config = Config.load(arguments.config)
+        if arguments.check:
+            print(config.describe())
+            for warning in config.warnings():
+                log(f"warning: {warning}")
+        elif arguments.test:
+            text = f"TEST alert from sentinelpot-alert on {plain(config.name)}. Real alerts will look like this one."
+            if not Alerter(config).deliver(text, {"event": "test"}):
+                log("the test alert could not be delivered")
+                return 1
+            log("test alert delivered")
+        else:
+            serve(config)
+        return 0
+    except ConfigError as e:
+        log(f"sentinelpot-alert: {e}")
+        return 78  # EX_CONFIG: the service unit does not restart on this
+    except (ValueError, OSError) as e:
+        log(f"sentinelpot-alert: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

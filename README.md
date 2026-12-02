@@ -7,6 +7,13 @@ A small, low-interaction honeypot sensor for Linux. It listens on the ports you 
 - **Cannot be blinded or filled up.** Thousands of idle connections do not stop it observing new ones, and one noisy source cannot push everyone else out of the journal.
 - **Contained.** Drops root before reading from the network, never opens outbound connections, never executes or stores what it receives beyond a short escaped summary.
 
+## What it is for
+
+| Use | What you get | Guide |
+|---|---|---|
+| **Internal tripwire** (recommended) | A decoy inside your network that nothing should ever touch. Any connection raises an alert: a compromised machine, spreading malware or an intruder looking around. Almost no false alarms. | [docs/INTERNAL.md](docs/INTERNAL.md) |
+| Internet-facing sensor | A record of who scans you and what they ask for, optionally turned into temporary firewall blocks on your real servers. | [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md), [docs/BLOCKLIST.md](docs/BLOCKLIST.md) |
+
 It records *who connected, to which port, and what they opened with*. It does not emulate a shell or a login, so it will not capture what an attacker does after "logging in". If you need that, use a high-interaction honeypot such as Cowrie.
 
 ## Try it in one minute
@@ -183,10 +190,10 @@ UDP sender addresses can be forged. If anything acts on the forwarded records, s
 
 ```ini
 forward = 203.0.113.20:5514
-forward_key_file = /run/credentials/observer.service/forward.key
+forward_key_file = /etc/sentinelpot/forward.key
 ```
 
-`install.sh` creates the secret in `/etc/sentinelpot/forward.key`, readable by root only; the systemd unit hands the service a private copy at the path above. Outside systemd, point `forward_key_file` at `/etc/sentinelpot/forward.key`; the observer reads it before giving up root. Copy the same file to the receiver.
+`install.sh` creates that secret, readable by root only. The observer reads it before giving up root; under systemd, where it never has root, the unit passes it a private copy. Copy the file's contents to the receiver.
 
 Each message then carries an HMAC-SHA256 of its JSON body as RFC 5424 structured data, and the body is unchanged:
 
@@ -224,7 +231,7 @@ For a public sensor, in rough order of value:
    - Cap the size of the blocklist and expire entries automatically.
 4. **Report or share**, if you want to contribute: abuse contacts and community blocklists accept this kind of data. Check their submission rules first.
 
-This repository includes that collector-side piece for servers protected by `ufw`: [`collector/sentinelpot-blocklist`](docs/BLOCKLIST.md) turns honeypot records into temporary `ufw deny` rules, with an allowlist, a cap, automatic expiry and a dry-run mode that is on by default.
+This repository includes both collector-side pieces. For internal sensors, [`collector/sentinelpot-alert`](docs/INTERNAL.md) posts to a webhook or runs your own command when a sensor is touched, with grouping and an hourly cap. For servers protected by `ufw`: [`collector/sentinelpot-blocklist`](docs/BLOCKLIST.md) turns honeypot records into temporary `ufw deny` rules, with an allowlist, a cap, automatic expiry and a dry-run mode that is on by default.
 
 What not to do:
 
@@ -311,12 +318,18 @@ Started as root, the observer binds its ports, switches to `run_as` (default `65
 
 ```sh
 cargo test --release                 # unit tests
-python3 tests/observer_smoke.py      # integration tests against target/release
+python3 tests/observer_smoke.py      # observer integration tests against target/release
+python3 tests/blocklist_test.py      # ufw blocklist collector
+python3 tests/alert_test.py          # alert collector, including observer-to-webhook end to end
 ```
 
 The integration tests cover each persona, journal escaping, capture levels, an idle-connection flood, rate limiting, rotation, forwarding to a live and to a dead collector, configuration errors and, when run as root, the privilege drop.
 
 `cargo build --release --features uring` also builds `sentinelpot-uring`, an experimental io_uring sensor that only counts connections. It is not installed and is the only code that uses the optional `io-uring` crate.
+
+## License and security
+
+Licensed under the [Apache License 2.0](LICENSE). To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Known limits
 

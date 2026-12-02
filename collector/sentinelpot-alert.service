@@ -1,0 +1,43 @@
+[Unit]
+Description=sentinelpot alert (notify when a honeypot is touched)
+Documentation=https://github.com/lewisjohnvillamor/hyperoptimized-honeypot/blob/main/docs/INTERNAL.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The configuration (it holds the webhook address) and the signing secret stay
+# root-only on disk; the service gets private copies as systemd credentials.
+LoadCredential=alert.conf:/etc/sentinelpot/alert.conf
+LoadCredential=forward.key:/etc/sentinelpot/forward.key
+ExecStart=/usr/local/sbin/sentinelpot-alert --config %d/alert.conf
+Restart=always
+RestartSec=5
+# A configuration error will not fix itself; do not loop on it.
+RestartPreventExitStatus=78
+
+# Needs no privileges at all: an unprivileged throwaway user.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+MemoryMax=128M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

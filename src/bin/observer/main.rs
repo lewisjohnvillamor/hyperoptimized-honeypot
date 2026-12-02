@@ -529,7 +529,12 @@ fn serve(config: Config) -> Result<(), String> {
     // Read while still privileged, so the key file can be root-only.
     let forward_key = match &config.forward_key_file {
         Some(path) => {
-            let raw = std::fs::read(path).map_err(|e| format!("cannot read forward_key_file {}: {e}", path.display()))?;
+            // Root-only on disk. Under systemd the service is unprivileged and reads the
+            // copy systemd provides as a credential of the same name instead.
+            let credential = std::env::var_os("CREDENTIALS_DIRECTORY").zip(path.file_name()).map(|(dir, name)| std::path::Path::new(&dir).join(name));
+            let raw = std::fs::read(path)
+                .or_else(|first| credential.map_or(Err(()), |copy| std::fs::read(copy).map_err(|_| ())).map_err(|()| first))
+                .map_err(|e| format!("cannot read forward_key_file {}: {e}", path.display()))?;
             let key = raw.trim_ascii().to_vec();
             if !(32..=4096).contains(&key.len()) {
                 return Err(format!("forward_key_file {} must hold 32 to 4096 characters, found {}", path.display(), key.len()));

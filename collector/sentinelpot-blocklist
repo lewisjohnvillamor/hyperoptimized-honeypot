@@ -134,11 +134,20 @@ class Config:
             except ConfigError as e:
                 raise ConfigError(f"{path}: line {number}: {key.strip()}: {e}")
         if config.key_file:
-            try:
-                with open(config.key_file, "rb") as f:
-                    config.key = f.read(8192).strip()
-            except OSError as e:
-                raise ConfigError(f"key_file {config.key_file}: {e.strerror}")
+            # Root-only on disk. Under systemd the service is unprivileged and reads the
+            # copy systemd provides as a credential of the same name instead.
+            candidates = [config.key_file]
+            if os.environ.get("CREDENTIALS_DIRECTORY"):
+                candidates.append(os.path.join(os.environ["CREDENTIALS_DIRECTORY"], os.path.basename(config.key_file)))
+            for candidate in candidates:
+                try:
+                    with open(candidate, "rb") as f:
+                        config.key = f.read(8192).strip()
+                    break
+                except OSError as e:
+                    error = e
+            else:
+                raise ConfigError(f"key_file {config.key_file}: {error.strerror}")
             if not 32 <= len(config.key) <= 4096:
                 raise ConfigError(f"key_file {config.key_file} must hold 32 to 4096 characters, found {len(config.key)}")
         return config
