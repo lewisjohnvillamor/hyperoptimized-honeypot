@@ -94,9 +94,13 @@ TEXT
         echo "$1: initial-upload-closes-no-bugs"
         case "$1" in
         sentinelpot)
-            echo "# Static PIE binaries (musl); they load no shared libraries."
-            echo "sentinelpot: shared-library-lacks-prerequisites [usr/bin/observer]"
-            echo "sentinelpot: shared-library-lacks-prerequisites [usr/bin/observer-status]" ;;
+            # Lintian versions report the static binaries under one tag or the other.
+            echo "# Statically linked against musl on purpose: one package then runs on every"
+            echo "# Debian and Ubuntu release, with no shared libraries to load or keep patched."
+            for binary in observer observer-status; do
+                echo "sentinelpot: statically-linked-binary [usr/bin/$binary]"
+                echo "sentinelpot: shared-library-lacks-prerequisites [usr/bin/$binary]"
+            done ;;
         sentinelpot-alert)
             echo "# Holds the webhook address, which for most chat services is a credential."
             echo "sentinelpot-alert: non-standard-file-perm 0600 != 0644 [etc/sentinelpot/alert.conf]" ;;
