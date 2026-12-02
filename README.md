@@ -51,24 +51,31 @@ Run this as an ordinary user. Started as root, the observer switches to an unpri
 
 New to this? Follow the step-by-step [walkthrough](docs/WALKTHROUGH.md), which goes from a fresh VPS to reading your first results.
 
-Needs Linux with systemd. On the server, with a Rust toolchain:
+Needs Linux with systemd. The simplest route is a release archive, which contains static binaries for x86_64 or ARM64 and needs nothing else on the server:
+
+```sh
+curl -LO https://github.com/lewisjohnvillamor/hyperoptimized-honeypot/releases/latest/download/sentinelpot-VERSION-x86_64-linux.tar.gz
+tar xzf sentinelpot-*.tar.gz && cd sentinelpot-*/
+sudo ./install.sh --start
+```
+
+Replace `VERSION` with the release number shown on the [releases page](https://github.com/lewisjohnvillamor/hyperoptimized-honeypot/releases), and check the download against the `.sha256` file published beside it.
+
+To build from source instead, with a Rust toolchain on the server:
 
 ```sh
 git clone https://github.com/lewisjohnvillamor/hyperoptimized-honeypot
 cd hyperoptimized-honeypot
+cargo build --release --locked --bin observer --bin status
 sudo ./install.sh --start
 ```
 
-The server does not need Rust. Build a static binary anywhere and copy three things:
+Or build the same archive yourself on any Linux machine and copy it over; no cross compiler is needed for ARM:
 
 ```sh
-rustup target add x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl --bin observer --bin status
-cp target/x86_64-unknown-linux-musl/release/observer ./observer
-cp target/x86_64-unknown-linux-musl/release/status ./observer-status
-tar czf sentinelpot.tgz observer observer-status install.sh deploy
-# on the server:
-tar xzf sentinelpot.tgz && sudo ./install.sh --start
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+scripts/package.sh                               # dist/sentinelpot-VERSION-x86_64-linux.tar.gz
+scripts/package.sh aarch64-unknown-linux-musl    # dist/sentinelpot-VERSION-aarch64-linux.tar.gz
 ```
 
 `install.sh` installs `/usr/local/bin/observer`, `/usr/local/bin/observer-status`, `/etc/sentinelpot/observer.conf` (never overwritten once it exists) and the systemd unit. **A fresh install listens on `127.0.0.1:8089` only**, so nothing is exposed until you edit the configuration.
@@ -97,6 +104,7 @@ journal = /var/lib/sentinelpot/events.log
 | Setting | Default | Meaning |
 |---|---|---|
 | `listen = ADDR:PORT [persona]` | `127.0.0.1:8089 http` | Repeat for each port, up to 64. Addresses are numeric; use `[::]:PORT` for IPv6. |
+| `hostname` | the machine's | Name shown where a protocol reveals one, such as the SMB server name. Up to 15 letters, digits or hyphens. |
 | `journal` | `events.log` | Journal path. A `.previous` file is kept beside it. |
 | `journal_max_bytes` | `8M` | Size at which the journal rotates. Disk use is at most twice this. |
 | `max_sessions` | `4096` | Connections tracked at once. When full, the oldest is dropped. |
@@ -109,16 +117,25 @@ journal = /var/lib/sentinelpot/events.log
 
 Unknown settings and malformed values are errors with a line number; the observer refuses to start rather than guess.
 
-**Personas** decide what a port says first:
+**Personas** decide what a port says. Each says just enough to be taken for the real service, refuses the login, and stops.
 
-| Persona | Behaviour |
-|---|---|
-| `http` | Answers any HTTP request with an empty `404`. |
-| `ssh` | Sends an OpenSSH banner, so clients reply with their identification string. |
-| `telnet` | Sends a `login:` prompt. |
-| `raw` | Sends nothing unprompted; still answers HTTP. |
+| Persona | Usual port | Behaviour | Identified by `nmap -sV` as |
+|---|---|---|---|
+| `http` | 80, 8080 | Answers any HTTP request with an empty `404`. | http |
+| `ssh` | 22 | Sends an OpenSSH banner, so clients reply with their identification string. | OpenSSH 9.6p1 Ubuntu |
+| `telnet` | 23 | Sends a `login:` prompt. | telnet (unconfirmed) |
+| `ftp` | 21 | vsftpd banner; asks for a password, then refuses it. | vsftpd 3.0.5 |
+| `mysql` | 3306 | MySQL handshake with a fresh salt; answers a login with "Access denied". | MySQL 5.7.42 |
+| `postgres` | 5432 | Declines TLS, then reports "too many clients". | PostgreSQL DB 14.1 - 14.5 |
+| `redis` | 6379 | Answers every command with "NOAUTH Authentication required". | not labelled by nmap 7.94 |
+| `smb` | 445 | Answers SMB1 negotiation as a Windows workgroup server named after `hostname`. | Microsoft Windows 7 - 10 microsoft-ds |
+| `rdp` | 3389 | Confirms the Remote Desktop connection request. | Microsoft Terminal Services |
+| `mssql` | 1433 | SQL Server pre-login response. | Microsoft SQL Server 2019 15.00.2000 |
+| `raw` | any | Sends nothing unprompted; still answers HTTP. | - |
 
-Every persona closes the connection after the first thing the client sends.
+The last column is what nmap 7.94 reported against a running sensor. `psql`, `redis-cli`, a MySQL client library and Python's `ftplib` were also pointed at it and each reported an ordinary refusal from what it took to be a real server.
+
+Only the first thing a client sends is journaled. Later messages on the same connection, which is where passwords travel, are answered and discarded.
 
 **Capture levels** decide what is kept besides addresses, ports, kind and byte count:
 
@@ -325,6 +342,8 @@ python3 tests/alert_test.py          # alert collector, including observer-to-we
 
 The integration tests cover each persona, journal escaping, capture levels, an idle-connection flood, rate limiting, rotation, forwarding to a live and to a dead collector, configuration errors and, when run as root, the privilege drop.
 
+Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.3.0 && git push origin v0.3.0`). The release workflow tests, packages both architectures and attaches the archives and checksums.
+
 `cargo build --release --features uring` also builds `sentinelpot-uring`, an experimental io_uring sensor that only counts connections. It is not installed and is the only code that uses the optional `io-uring` crate.
 
 ## License and security
@@ -334,7 +353,9 @@ Licensed under the [Apache License 2.0](LICENSE). To report a vulnerability, see
 ## Known limits
 
 - Linux only, one thread, one process.
-- Low interaction: one exchange per connection. No TLS handshake, shell, or login emulation.
+- Low interaction: at most four short exchanges per connection, always ending in a refusal. No TLS handshake, shell, or successful login.
+- Personas are recognisable to a careful attacker. Versions and banners are fixed, the `smb` persona answers only SMB1 negotiation (SMB2-only clients get no reply), `rdp` closes after the first exchange, and an operating-system fingerprint of the machine will say Linux whatever the personas claim. Choose personas that tell one story per sensor.
+- Release archives are built and tested for x86_64 and ARM64; the ARM64 build has only been run under emulation.
 - A request that arrives split across packets is classified from its first packet only.
 - The per-source budget is best-effort: it uses a fixed 4,096-entry table, so two sources that share an entry reset each other's count.
 - Forwarding is UDP syslog only: optionally signed, but not encrypted, with no delivery guarantee and no resending of records missed while the collector was down.

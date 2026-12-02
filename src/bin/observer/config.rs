@@ -1,5 +1,6 @@
 //! Configuration: a small `key = value` file plus command-line overrides.
 //! Unknown keys and malformed values are errors, never silently ignored.
+use crate::persona::{Persona, ALL};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,7 +21,9 @@ OPTIONS:
     -V, --version       show the version
 
 CONFIG FILE (one `key = value` per line, `#` starts a comment):
-    listen = ADDR [http|ssh|telnet|raw]   repeatable; persona defaults to http
+    listen = ADDR [PERSONA]               repeatable; persona defaults to http. Personas:
+                                          http ssh telnet raw ftp mysql postgres redis rdp smb mssql
+    hostname = NAME                       name the sensor presents (default: the machine's)
     journal = PATH
     journal_max_bytes = 8M                rotated once; disk use is at most twice this
     max_sessions = 4096                   concurrent connections tracked
@@ -31,39 +34,6 @@ CONFIG FILE (one `key = value` per line, `#` starts a comment):
     forward_key_file = PATH               sign forwarded records with the secret in this file
     run_as = UID:GID                      identity to drop to when started as root
 ";
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Persona {
-    /// Answers HTTP requests with an empty 404.
-    Http,
-    /// Sends an OpenSSH banner so clients reveal their identification string.
-    Ssh,
-    /// Sends a login prompt.
-    Telnet,
-    /// Sends nothing unprompted; still answers HTTP.
-    Raw,
-}
-
-impl Persona {
-    pub fn name(self) -> &'static str {
-        match self {
-            Persona::Http => "http",
-            Persona::Ssh => "ssh",
-            Persona::Telnet => "telnet",
-            Persona::Raw => "raw",
-        }
-    }
-    pub fn greeting(self) -> &'static [u8] {
-        match self {
-            Persona::Ssh => b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n",
-            Persona::Telnet => b"\r\nlogin: ",
-            Persona::Http | Persona::Raw => b"",
-        }
-    }
-    pub fn answers_http(self) -> bool {
-        matches!(self, Persona::Http | Persona::Raw)
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Capture {
@@ -100,6 +70,7 @@ pub struct Config {
     pub timeout: Duration,
     pub capture: Capture,
     pub rate_limit_per_minute: u32,
+    pub hostname: Option<String>,
     pub forward: Option<SocketAddr>,
     pub forward_key_file: Option<PathBuf>,
     pub run_as: Option<(u32, u32)>,
@@ -115,6 +86,7 @@ impl Default for Config {
             timeout: Duration::from_secs(5),
             capture: Capture::Summary,
             rate_limit_per_minute: 120,
+            hostname: None,
             forward: None,
             forward_key_file: None,
             run_as: None,
@@ -138,11 +110,11 @@ fn listen(value: &str) -> Result<Listen, String> {
     let mut parts = value.split_whitespace();
     let addr = address(parts.next().ok_or("missing address")?)?;
     let persona = match parts.next() {
-        None | Some("http") => Persona::Http,
-        Some("ssh") => Persona::Ssh,
-        Some("telnet") => Persona::Telnet,
-        Some("raw") => Persona::Raw,
-        Some(other) => return Err(format!("unknown persona `{other}` (expected http, ssh, telnet or raw)")),
+        None => Persona::Http,
+        Some(name) => Persona::parse(name).ok_or_else(|| {
+            let known: Vec<&str> = ALL.iter().map(|(_, n)| *n).collect();
+            format!("unknown persona `{name}` (expected one of: {})", known.join(", "))
+        })?,
     };
     match parts.next() {
         Some(extra) => Err(format!("unexpected `{extra}` after persona")),
@@ -170,6 +142,13 @@ impl Config {
             "max_sessions" => self.max_sessions = number(value, 16, 1 << 20)? as usize,
             "timeout_seconds" => self.timeout = Duration::from_secs(number(value, 1, 3600)?),
             "rate_limit_per_minute" => self.rate_limit_per_minute = number(value, 0, u32::MAX as u64)? as u32,
+            "hostname" => {
+                let valid = (1..=15).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !value.starts_with('-');
+                if !valid {
+                    return Err("expected 1 to 15 letters, digits or hyphens".into());
+                }
+                self.hostname = Some(value.into());
+            }
             "forward" => {
                 let target = address(value)?;
                 if target.port() == 0 || target.ip().is_unspecified() || target.ip().is_multicast() {
@@ -221,6 +200,9 @@ impl Config {
         }
         out += &format!("journal = {}\njournal_max_bytes = {}\nmax_sessions = {}\ntimeout_seconds = {}\ncapture = {}\nrate_limit_per_minute = {}\n",
             self.journal.display(), self.journal_max_bytes, self.max_sessions, self.timeout.as_secs(), self.capture.name(), self.rate_limit_per_minute);
+        if let Some(name) = &self.hostname {
+            out += &format!("hostname = {name}\n");
+        }
         if let Some(target) = self.forward {
             out += &format!("forward = {target}\n");
         }
@@ -302,11 +284,13 @@ mod tests {
         assert_eq!(c.forward_key_file, Some(PathBuf::from("/etc/k")));
         let Command::Run(c) = run(&["-c", "x", "127.0.0.1:9", "j.log"], file).unwrap() else { panic!() };
         assert_eq!((c.listen.len(), c.journal), (1, PathBuf::from("j.log")));
+        let Command::Run(c) = run(&["-c", "x"], "listen = 0.0.0.0:445 smb\nlisten = 0.0.0.0:3306 mysql\nhostname = fs02\n").unwrap() else { panic!() };
+        assert_eq!((c.listen[0].persona, c.listen[1].persona, c.hostname.as_deref()), (Persona::Smb, Persona::Mysql, Some("fs02")));
     }
 
     #[test]
     fn rejects_mistakes() {
-        for bad in ["forward = 0.0.0.0:514", "forward = 255.255.255.255:514", "forward = 10.0.0.5:0", "forward = logs.example:514", "listen = localhost:80", "listen = 0.0.0.0:80 ftp", "colour = blue", "max_sessions = 3", "run_as = 0:0", "just words", "timeout_seconds = soon"] {
+        for bad in ["hostname = my host", "hostname = a-name-that-is-too-long", "forward = 0.0.0.0:514", "forward = 255.255.255.255:514", "forward = 10.0.0.5:0", "forward = logs.example:514", "listen = localhost:80", "listen = 0.0.0.0:80 gopher", "colour = blue", "max_sessions = 3", "run_as = 0:0", "just words", "timeout_seconds = soon"] {
             let error = run(&["-c", "x"], bad).unwrap_err();
             assert!(error.contains("line 1"), "{bad}: {error}");
         }

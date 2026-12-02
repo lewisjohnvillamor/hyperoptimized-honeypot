@@ -12,8 +12,10 @@ mod config;
 mod forward;
 mod journal;
 mod limiter;
+mod persona;
 
-use config::{Capture, Command, Config, Persona};
+use config::{Capture, Command, Config};
+use persona::{Context, Next, Persona, MAX_STEPS};
 use forward::{Fields, Forwarder};
 use journal::Journal;
 use limiter::{Admit, Limiter};
@@ -30,7 +32,6 @@ const ACCEPT_BURST: usize = 256;
 const EVENT_BATCH: usize = 256;
 /// Large enough that an ordinary request is consumed whole, so closing does not reset the peer.
 const SCRATCH: usize = 16 * 1024;
-const RESPONSE: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 /// epoll tokens at or above this value identify listeners rather than sessions.
 const LISTENER_BASE: u64 = u64::MAX - 0xffff;
 const UNPRIVILEGED: (u32, u32) = (65534, 65534);
@@ -57,8 +58,7 @@ impl Kind {
 }
 
 fn classify(buf: &[u8]) -> Kind {
-    const METHODS: [&[u8]; 10] = [b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ", b"TRACE ", b"PROPFIND "];
-    if METHODS.iter().any(|m| buf.starts_with(m)) {
+    if persona::is_http(buf) {
         Kind::Http
     } else if buf.starts_with(b"SSH-") {
         Kind::Ssh
@@ -164,15 +164,15 @@ impl Log {
 struct Session {
     fd: RawFd,
     generation: u32,
-    sent: u16,
-    responding: bool,
+    /// Client messages answered so far.
+    step: u8,
     recorded: bool,
     listener: u16,
     port: u16,
     address: IpAddr,
 }
 
-const FREE: Session = Session { fd: -1, generation: 0, sent: 0, responding: false, recorded: false, listener: 0, port: 0, address: IpAddr::V4(Ipv4Addr::UNSPECIFIED) };
+const FREE: Session = Session { fd: -1, generation: 0, step: 0, recorded: false, listener: 0, port: 0, address: IpAddr::V4(Ipv4Addr::UNSPECIFIED) };
 
 struct Bound {
     socket: TcpListener,
@@ -190,6 +190,12 @@ struct Observer {
     timeout: Duration,
     log: Log,
     scratch: Box<[u8; SCRATCH]>,
+    /// Reused buffer for the reply being built.
+    answer: Vec<u8>,
+    host: String,
+    /// Randomly keyed; source of per-connection challenge values.
+    keys: std::collections::hash_map::RandomState,
+    accepted: u64,
     stamp: u64,
 }
 
@@ -204,6 +210,18 @@ fn errno() -> i32 {
 
 fn token(slot: u32, generation: u32) -> u64 {
     (generation as u64) << 32 | slot as u64
+}
+
+/// Hand a small reply to the kernel in one go. Replies are far smaller than a
+/// socket's send buffer, so a short or refused send means the peer is not
+/// reading; the caller closes rather than wait on it.
+fn send_all(fd: RawFd, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    // SAFETY: `bytes` is a live slice.
+    let n = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
+    n == bytes.len() as isize
 }
 
 fn unix_seconds() -> u64 {
@@ -230,7 +248,7 @@ fn peer_of(storage: &libc::sockaddr_storage) -> (IpAddr, u16) {
 }
 
 impl Observer {
-    fn new(listeners: Vec<Bound>, log: Log, capacity: usize, timeout: Duration) -> io::Result<Self> {
+    fn new(listeners: Vec<Bound>, log: Log, capacity: usize, timeout: Duration, host: String) -> io::Result<Self> {
         // SAFETY: plain syscall, result checked below.
         let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epoll < 0 {
@@ -245,6 +263,10 @@ impl Observer {
             timeout,
             log,
             scratch: Box::new([0; SCRATCH]),
+            answer: Vec::with_capacity(1024),
+            host,
+            keys: std::collections::hash_map::RandomState::new(),
+            accepted: 0,
             stamp: unix_seconds(),
         })
     }
@@ -297,39 +319,21 @@ impl Observer {
         }
         let peer = self.peer(slot);
         let data = &self.scratch[..n as usize];
-        let kind = classify(data);
-        self.log.record(self.stamp, &peer, kind, data);
-        self.sessions[slot as usize].recorded = true;
-        let persona = self.listeners[self.sessions[slot as usize].listener as usize].persona;
-        if kind == Kind::Http && persona.answers_http() {
-            self.respond(slot)
-        } else {
-            Step::Close
-        }
-    }
-
-    fn respond(&mut self, slot: u32) -> Step {
         let session = &mut self.sessions[slot as usize];
-        let rest = &RESPONSE[session.sent as usize..];
-        // SAFETY: `rest` is a live slice.
-        let n = unsafe { libc::send(session.fd, rest.as_ptr().cast(), rest.len(), libc::MSG_NOSIGNAL) };
-        if n < 0 && !matches!(errno(), libc::EAGAIN | libc::EINTR) {
+        if !session.recorded {
+            // Only the first message is journaled; later ones may be passwords.
+            self.log.record(self.stamp, &peer, classify(data), data);
+            session.recorded = true;
+        }
+        let persona = self.listeners[session.listener as usize].persona;
+        let context = Context { host: &self.host, peer: peer.address, unix_seconds: self.stamp, nonce: std::hash::BuildHasher::hash_one(&self.keys, (self.accepted, slot, session.step)) };
+        self.answer.clear();
+        let next = persona::reply(persona, session.step, data, &context, &mut self.answer);
+        session.step += 1;
+        if !send_all(session.fd, &self.answer) || next == Next::Close || session.step >= MAX_STEPS {
             return Step::Close;
         }
-        session.sent += n.max(0) as u16;
-        if session.sent as usize == RESPONSE.len() {
-            return Step::Close;
-        }
-        // Send buffer full (practically unreachable for one small response): wait for space.
-        let already_waiting = std::mem::replace(&mut session.responding, true);
-        let (fd, data) = (session.fd, token(slot, session.generation));
-        let first = self.control(libc::EPOLL_CTL_ADD, fd, libc::EPOLLOUT as u32, data);
-        let armed = match first {
-            Err(e) if e.raw_os_error() == Some(libc::EEXIST) && !already_waiting => self.control(libc::EPOLL_CTL_MOD, fd, libc::EPOLLOUT as u32, data),
-            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(()),
-            other => other,
-        };
-        if armed.is_ok() { Step::Keep } else { Step::Close }
+        Step::Keep
     }
 
     fn evict_oldest(&mut self) {
@@ -395,23 +399,24 @@ impl Observer {
             };
             let generation = self.sessions[slot as usize].generation;
             let (address, port) = peer_of(&storage);
-            self.sessions[slot as usize] = Session { fd, generation, sent: 0, responding: false, recorded: false, listener: index as u16, port, address };
-            let greeting = persona.greeting();
-            if !greeting.is_empty() {
-                // SAFETY: `greeting` is a live static slice. A fresh socket's send buffer cannot be full.
-                unsafe { libc::send(fd, greeting.as_ptr().cast(), greeting.len(), libc::MSG_NOSIGNAL) };
+            self.sessions[slot as usize] = Session { fd, generation, step: 0, recorded: false, listener: index as u16, port, address };
+            self.accepted = self.accepted.wrapping_add(1);
+            let context = Context { host: &self.host, peer: address, unix_seconds: self.stamp, nonce: std::hash::BuildHasher::hash_one(&self.keys, self.accepted) };
+            self.answer.clear();
+            persona::greet(persona, &context, &mut self.answer);
+            if !send_all(fd, &self.answer) {
+                self.finish(slot);
+                continue;
             }
             // The request has usually arrived with the handshake; try before registering.
             if let Step::Close = self.read_request(slot) {
                 self.finish(slot);
                 continue;
             }
-            if !self.sessions[slot as usize].responding {
-                let interest = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
-                if self.control(libc::EPOLL_CTL_ADD, fd, interest, token(slot, generation)).is_err() {
-                    self.finish(slot);
-                    continue;
-                }
+            let interest = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+            if self.control(libc::EPOLL_CTL_ADD, fd, interest, token(slot, generation)).is_err() {
+                self.finish(slot);
+                continue;
             }
             self.deadlines.push_back((slot, generation, Instant::now() + self.timeout));
         }
@@ -453,8 +458,6 @@ impl Observer {
                 }
                 let step = if flags & libc::EPOLLERR as u32 != 0 {
                     Step::Close
-                } else if session.responding {
-                    self.respond(slot)
                 } else {
                     // On hangup this still reads first, so data sent just before a close is journaled.
                     self.read_request(slot)
@@ -470,6 +473,15 @@ impl Observer {
             }
         }
     }
+}
+
+/// This machine's short host name, reduced to what is safe in a banner or a syslog header.
+fn machine_name() -> String {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the buffer is writable for the length given; the result is NUL-terminated or truncated.
+    let ok = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } == 0;
+    let name: String = buffer.iter().take_while(|&&b| b != 0 && b != b'.').filter(|b| b.is_ascii_alphanumeric() || **b == b'-').map(|&b| b as char).take(15).collect();
+    if ok && !name.is_empty() { name } else { "localhost".into() }
 }
 
 /// Raise the soft descriptor limit to the hard limit and return it.
@@ -564,10 +576,11 @@ fn serve(config: Config) -> Result<(), String> {
     if capacity < config.max_sessions {
         eprintln!("observer: max_sessions reduced from {} to {capacity} by the open-file limit", config.max_sessions);
     }
+    let host = config.hostname.clone().unwrap_or_else(machine_name);
     let forwarder = match config.forward {
         Some(target) => {
             eprintln!("observer: forwarding records to {target} (syslog over UDP, {})", if forward_key.is_some() { "signed" } else { "unsigned" });
-            Some(Forwarder::new(target, forward_key).map_err(|e| format!("cannot set up forwarding to {target}: {e}"))?)
+            Some(Forwarder::new(target, forward_key, host.clone()).map_err(|e| format!("cannot set up forwarding to {target}: {e}"))?)
         }
         None => None,
     };
@@ -581,7 +594,7 @@ fn serve(config: Config) -> Result<(), String> {
         last_complaint: 0,
         last_forward_complaint: 0,
     };
-    let mut observer = Observer::new(listeners, log, capacity, config.timeout).map_err(|e| e.to_string())?;
+    let mut observer = Observer::new(listeners, log, capacity, config.timeout, host).map_err(|e| e.to_string())?;
     observer.run().map_err(|e| e.to_string())
 }
 

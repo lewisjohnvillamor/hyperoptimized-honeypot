@@ -31,7 +31,18 @@ Any systemd from 247 onward (Debian 11, Ubuntu 22.04 or newer) supports every op
 
 ## 2. Install the observer
 
-Pick one of the two routes.
+Pick one of the routes.
+
+### Quickest: a release archive
+
+No compiler or toolchain needed. Download the archive for your server's architecture (`x86_64` or `aarch64`) from the [releases page](https://github.com/lewisjohnvillamor/hyperoptimized-honeypot/releases), check it against the published `.sha256`, then:
+
+```sh
+tar xzf sentinelpot-*-linux.tar.gz && cd sentinelpot-*/
+sudo ./install.sh
+```
+
+If there is no release for the version you want, use one of the routes below.
 
 ### Route A: build on the server
 

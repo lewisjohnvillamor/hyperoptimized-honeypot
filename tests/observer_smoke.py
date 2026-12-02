@@ -132,6 +132,76 @@ def test_protocols_and_journal(tmp):
         assert "GET /admin?x=1 HTTP/1.1" in subprocess.run([STATUS, str(journal)], capture_output=True, text=True, check=True).stdout
 
 
+def test_service_personas(tmp):
+    """Each service persona, driven with the bytes real clients and scanners send."""
+    import ftplib
+    import re
+    import struct
+    names = ("ftp", "mysql", "postgres", "redis", "rdp", "smb", "mssql")
+    with observer(tmp, {"rate_limit_per_minute": 0, "capture": "prefix", "hostname": "fs02"}, names) as (ports, journal, _):
+        port = dict(zip(names, ports))
+
+        client = ftplib.FTP()
+        assert client.connect("127.0.0.1", port["ftp"], timeout=3) == "220 (vsFTPd 3.0.5)"
+        try:
+            client.login("admin", "ftp-secret-pw")
+            raise AssertionError("ftp login must be refused")
+        except ftplib.error_perm as refusal:
+            assert str(refusal) == "530 Login incorrect."
+
+        with socket.create_connection(("127.0.0.1", port["mysql"]), timeout=3) as s:
+            hello = s.recv(1024)
+            assert int.from_bytes(hello[:3], "little") == len(hello) - 4 and hello[3:5] == b"\x00\x0a"
+            assert hello[5:].startswith(b"5.7.42-0ubuntu0.18.04.1\0") and hello.endswith(b"mysql_native_password\0")
+            login = bytes(32) + b"root\0" + b"\x14" + b"h" * 20 + b"mysql_native_password\0"
+            s.sendall(len(login).to_bytes(3, "little") + b"\x01" + login)
+            error = s.recv(1024)
+            assert error[3:7] == b"\x02\xff\x15\x04" and error[7:] == b"#28000Access denied for user 'root'@'127.0.0.1' (using password: YES)"
+            assert s.recv(16) == b""
+        with socket.create_connection(("127.0.0.1", port["mysql"]), timeout=3) as s:
+            other = s.recv(1024)
+        assert other[-34:-22] != hello[-34:-22], "the salt must differ between connections"
+
+        with socket.create_connection(("127.0.0.1", port["postgres"]), timeout=3) as s:
+            s.sendall(struct.pack(">II", 8, 80877103))                       # SSLRequest
+            assert s.recv(16) == b"N"
+            startup = b"user\0postgres\0database\0postgres\0\0"
+            s.sendall(struct.pack(">II", len(startup) + 8, 196608) + startup)
+            error = s.recv(1024)
+            assert error[:1] == b"E" and struct.unpack(">I", error[1:5])[0] == len(error) - 1
+            assert b"C53300\0Msorry, too many clients already\0" in error and s.recv(16) == b""
+
+        with socket.create_connection(("127.0.0.1", port["redis"]), timeout=3) as s:
+            s.sendall(b"*1\r\n$4\r\nPING\r\n")
+            assert s.recv(256) == b"-NOAUTH Authentication required.\r\n"
+            s.sendall(b"*2\r\n$4\r\nAUTH\r\n$15\r\nredis-secret-pw\r\n")
+            assert s.recv(256).startswith(b"-WRONGPASS ")
+
+        # The probes below are nmap's own, and the patterns are the ones nmap matches replies against.
+        rdp = exchange(port["rdp"], b"\x03\0\0*%\xe0\0\0\0\0\0Cookie: mstshash=nmap\r\n\x01\0\x08\0\x03\0\0\0")
+        assert rdp == b"\x03\0\0\x13\x0e\xd0\0\0\x124\0\x02\x1f\x08\0\x02\0\0\0"
+
+        dialects = b"".join(b"\x02" + d + b"\0" for d in (b"PC NETWORK PROGRAM 1.0", b"MICROSOFT NETWORKS 1.03", b"MICROSOFT NETWORKS 3.0", b"LANMAN1.0", b"LM1.2X002", b"Samba", b"NT LANMAN 1.0", b"NT LM 0.12"))
+        negotiate = b"\xffSMBr\0\0\0\0\x08\x01\x40" + bytes(14) + b"\x40\x06\0\0\x01\0" + b"\0" + struct.pack("<H", len(dialects)) + dialects
+        smb = exchange(port["smb"], struct.pack(">I", len(negotiate)) + negotiate)
+        windows = re.compile(rb"^\0\0\0.\xffSMBr\0\0\0\0\x88\x01@\0\0\0\0\0\0\0\0\0\0\0\0\0\0@\x06\0\0\x01\0\x11\x07\0.\n\0\x01\0\x04\x11\0\0\0\0\x01\0\0\0\0\0\xfc\xe3\x01\0.{21}((?:..)*)\0\0((?:..)*)\0\0", re.S)
+        match = windows.match(smb)
+        assert match and struct.unpack(">I", smb[:4])[0] == len(smb) - 4, smb
+        assert match.group(1).decode("utf-16-le") == "WORKGROUP" and match.group(2).decode("utf-16-le") == "FS02"
+        assert exchange(port["smb"], b"\0\0\0\x04\xfeSMB") == b"", "an SMB2-only client gets no reply"
+
+        prelogin = bytes.fromhex("1201003400000000000015000601001b000102001c000c0300280004ff080001550000004d5353514c53657276657200480f0000")
+        mssql = exchange(port["mssql"], prelogin)
+        assert mssql == bytes.fromhex("0401002500000100" "000015000601001b000102001c000103001d0000ff" "0f0007d000000200")
+
+        text = journal.read_text()
+        rows = records(journal)
+        # One record per connection: nine connections, of which one (the second MySQL one) sent nothing.
+        assert [r[4] for r in rows].count("tcp") == 8 and [r[4] for r in rows].count("silent") == 1 and len(rows) == 9, rows
+        assert "USER admin" in text, "the first message is journaled"
+        assert "ftp-secret-pw" not in text and "redis-secret-pw" not in text, "later messages, which carry passwords, are never journaled"
+
+
 def test_prefix_capture(tmp):
     with observer(tmp, {"rate_limit_per_minute": 0, "capture": "prefix"}) as (ports, journal, _):
         exchange(ports[0], b"*1\r\n$4\r\nINFO\r\n")

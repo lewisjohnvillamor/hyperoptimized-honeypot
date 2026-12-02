@@ -4,3 +4,4 @@ bench/**/Cargo.lock
 *.log
 *.previous
 __pycache__/
+dist/

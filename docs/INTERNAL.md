@@ -22,20 +22,17 @@ Both parts are small. The sensor is a 470 KB binary using about 2.5 MB of memory
 
 ## 2. Install and configure the sensor
 
-Install as in the [walkthrough](WALKTHROUGH.md#2-install-the-observer), then set `/etc/sentinelpot/observer.conf` to listen on the ports an intruder moving through a network tries first:
+Install as in the [walkthrough](WALKTHROUGH.md#2-install-the-observer), then set `/etc/sentinelpot/observer.conf` to listen on the ports an intruder moving through a network tries first.
+
+**Make each sensor tell one story.** A machine that offers Windows file sharing, an Ubuntu SSH banner and Redis at once looks wrong to anyone paying attention. Pick the set that matches what the sensor is pretending to be.
+
+A decoy Windows server:
 
 ```ini
-listen = 0.0.0.0:22 ssh          # move the sensor's own sshd to another port first
-listen = 0.0.0.0:23 telnet
-listen = 0.0.0.0:80 http
-listen = 0.0.0.0:443 raw
-listen = 0.0.0.0:445 raw         # Windows file sharing
-listen = 0.0.0.0:3389 raw        # Remote Desktop
-listen = 0.0.0.0:1433 raw        # SQL Server
-listen = 0.0.0.0:3306 raw        # MySQL
-listen = 0.0.0.0:5432 raw        # PostgreSQL
-listen = 0.0.0.0:6379 raw        # Redis
-listen = 0.0.0.0:8080 http
+hostname = fs02                   # shown as the server's name over SMB
+listen = 0.0.0.0:445 smb          # Windows file sharing
+listen = 0.0.0.0:3389 rdp         # Remote Desktop
+listen = 0.0.0.0:1433 mssql       # SQL Server
 
 journal = /var/lib/sentinelpot/events.log
 
@@ -44,7 +41,18 @@ forward = 10.0.0.5:5515
 forward_key_file = /etc/sentinelpot/forward.key
 ```
 
-The `raw` persona accepts the connection and records whatever the client sends first. It does not imitate the real service, which is enough here: the alarm is that someone connected at all.
+A decoy Linux server uses these instead:
+
+```ini
+listen = 0.0.0.0:22 ssh           # move the sensor's own sshd to another port first
+listen = 0.0.0.0:21 ftp
+listen = 0.0.0.0:80 http
+listen = 0.0.0.0:3306 mysql
+listen = 0.0.0.0:5432 postgres
+listen = 0.0.0.0:6379 redis
+```
+
+Each persona answers just enough that a scanner such as `nmap -sV`, or a real client, takes it for the service, then refuses the login. For any other port, the `raw` persona accepts the connection and records what arrives without pretending to be anything, which is still enough to raise the alarm.
 
 ```sh
 observer --check --config /etc/sentinelpot/observer.conf
@@ -147,5 +155,5 @@ Text that came from the connecting machine is cleaned before it goes into the ch
 - **It detects, it does not block.** Internal sources are private addresses, which [`sentinelpot-blocklist`](BLOCKLIST.md) deliberately never blocks; isolating an internal machine is a decision for a person.
 - **Low interaction.** It records the first thing a client sends and closes. It will not capture what an intruder would do after logging in.
 - **Alert delivery is best effort.** A webhook that is down when an alert fires loses that alert; the record is still in the sensor's journal. Records travel over UDP and are not encrypted, only signed.
-- **A careful intruder can recognise it** as not being a real file server or database. Most internal scanning is automated or hurried and does not check.
+- **A careful intruder can recognise it.** The personas pass a service scan and a login attempt, not sustained use: versions are fixed, every login is refused, and the machine's network fingerprint is Linux even when it presents Windows services. Most internal scanning is automated or hurried and does not check.
 - **Not yet exercised on a live network.** The chain from connection to webhook is tested end to end on one machine; the systemd units have been verified statically only.

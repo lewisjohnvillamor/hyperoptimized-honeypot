@@ -39,21 +39,12 @@ pub struct Forwarder {
     pub dropped: u64,
 }
 
-fn hostname() -> String {
-    let mut buffer = [0u8; 256];
-    // SAFETY: the buffer is writable for its full length; the result is NUL-terminated or truncated.
-    let ok = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } == 0;
-    // Letters, digits, dot and hyphen only: nothing that could be mistaken for syslog structure.
-    let name: String = buffer.iter().take_while(|&&b| b != 0).filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')).map(|&b| b as char).take(255).collect();
-    if ok && !name.is_empty() { name } else { "-".into() }
-}
-
 impl Forwarder {
-    pub fn new(target: SocketAddr, key: Option<Vec<u8>>) -> io::Result<Self> {
+    pub fn new(target: SocketAddr, key: Option<Vec<u8>>, host: String) -> io::Result<Self> {
         let local = if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
         let socket = UdpSocket::bind(local)?;
         socket.set_nonblocking(true)?;
-        Ok(Self { socket, target, host: hostname(), packet: Vec::with_capacity(2048), body: Vec::with_capacity(2048), key, stamp: u64::MAX, time: String::new(), dropped: 0 })
+        Ok(Self { socket, target, host, packet: Vec::with_capacity(2048), body: Vec::with_capacity(2048), key, stamp: u64::MAX, time: String::new(), dropped: 0 })
     }
 
     /// Build one RFC 5424 message with a JSON body. Split out so it can be tested without a socket.
@@ -102,8 +93,7 @@ mod tests {
 
     #[test]
     fn renders_syslog_with_json_body() {
-        let mut forwarder = Forwarder::new("127.0.0.1:9".parse().unwrap(), None).unwrap();
-        forwarder.host = "sensor1".into();
+        let mut forwarder = Forwarder::new("127.0.0.1:9".parse().unwrap(), None, "sensor1".into()).unwrap();
         let fields = Fields { stamp: 1_796_152_474, source: "203.0.113.9".parse().unwrap(), source_port: 51234, local_port: 80, kind: "http", bytes: 78,
             detail: br#"GET /"x"\x09 HTTP/1.1"#, user_agent: b"-" };
         let text = String::from_utf8(forwarder.render(&fields).to_vec()).unwrap();
