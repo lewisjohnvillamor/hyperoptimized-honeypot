@@ -1,13 +1,19 @@
 //! Size-bounded append-only journal: the live file plus one rotated `.previous`.
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
+/// Unwritten records kept in memory while the disk refuses them.
+const PENDING: usize = 64 * 1024;
+
 pub struct Journal {
-    file: BufWriter<File>,
+    file: File,
+    /// Whole records not yet in the file.
+    pending: Vec<u8>,
     path: PathBuf,
-    size: u64,
+    /// Bytes in the file, always ending on a record boundary.
+    written: u64,
     limit: u64,
 }
 
@@ -25,27 +31,53 @@ impl Journal {
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "journal is not a regular file"));
         }
-        let size = file.metadata()?.len();
-        Ok(Self { file: BufWriter::with_capacity(64 * 1024, file), path, size, limit })
+        let written = file.metadata()?.len();
+        Ok(Self { file, pending: Vec::with_capacity(PENDING), path, written, limit })
     }
 
-    /// Append one complete line, rotating first if it would exceed the limit.
+    /// Queue one complete line, rotating first if it would exceed the limit.
+    /// An error means this line was dropped.
     pub fn append(&mut self, line: &[u8]) -> io::Result<()> {
-        let len = line.len() as u64;
-        if self.size + len > self.limit && self.size > 0 {
-            self.file.flush()?;
-            self.file.get_ref().sync_data()?;
-            std::fs::rename(&self.path, self.path.with_extension("previous"))?;
-            self.file = BufWriter::with_capacity(64 * 1024, open(&self.path, true)?);
-            self.size = 0;
+        let size = self.written + self.pending.len() as u64;
+        if size + line.len() as u64 > self.limit && size > 0 {
+            self.rotate()?;
         }
-        self.file.write_all(line)?;
-        self.size += len;
+        if self.pending.len() + line.len() > PENDING {
+            self.flush()?;
+        }
+        self.pending.extend_from_slice(line);
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        // On a full disk the flush fails, but the rename below frees the space of the
+        // older file; what is still pending then goes to the new one.
+        if self.flush().is_ok() {
+            self.file.sync_data()?;
+        }
+        match std::fs::rename(&self.path, self.path.with_extension("previous")) {
+            // The live file is gone: moved away by someone, or by an earlier attempt that
+            // could not create its successor. Either way, start a new one.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+        self.file = open(&self.path, true)?;
+        self.written = 0;
         Ok(())
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.file.write_all(&self.pending) {
+            // Take back a partial write, so the file never holds a torn record.
+            let _ = self.file.set_len(self.written);
+            return Err(error);
+        }
+        self.written += self.pending.len() as u64;
+        self.pending.clear();
+        Ok(())
     }
 }
 
@@ -77,6 +109,14 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("elsewhere"), &link).unwrap();
         assert!(Journal::open(link, 64).is_err());
         assert!(!dir.join("elsewhere").exists());
+
+        // Someone moves the live file away; recording resumes in a new one at the next rotation.
+        std::fs::rename(&path, dir.join("taken")).unwrap();
+        for i in 0..20 {
+            journal.append(format!("record number {i:02}\n").as_bytes()).unwrap();
+        }
+        journal.flush().unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with("record number 19\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

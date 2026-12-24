@@ -113,7 +113,7 @@ impl Log {
 
     /// Journal and forward one record, within the source's budget. `detail` comes with its length limit.
     fn write(&mut self, stamp: u64, peer: &Peer, name: &str, bytes: usize, detail: (&[u8], usize), agent: &[u8]) {
-        let (name, bytes, detail, agent) = match self.limiter.admit(peer.address, stamp / 60) {
+        let (name, bytes, detail, agent) = match self.limiter.admit(peer.address, name == "login", stamp / 60) {
             Admit::Yes => (name, bytes, detail, agent),
             Admit::Marker => ("ratelimited", 0, (&b""[..], 0), &b""[..]),
             Admit::No => return,

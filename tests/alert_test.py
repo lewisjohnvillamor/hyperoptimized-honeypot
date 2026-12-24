@@ -186,6 +186,21 @@ def test_console_is_escaped_and_local_only(tmp):
     hook.close()
 
 
+def test_forged_values_cannot_crash_a_collector(tmp):
+    loader = importlib.machinery.SourceFileLoader("blocklist", str(ROOT / "collector/sentinelpot-blocklist"))
+    blocklist = importlib.util.module_from_spec(importlib.util.spec_from_loader("blocklist", loader))
+    loader.exec_module(blocklist)
+    good = {k: json.dumps(v) for k, v in record(kind="http", detail="x").items()}
+    for key in good:
+        for value in ("Infinity", "NaN", "1e999", "null", "[]", "{}", '"\\ud800\\u0000"', "-1", "9" * 3500, "[" * 3500):
+            body = "{" + ",".join(f'"{k}":{value if k == key else v}' for k, v in good.items()) + "}"
+            datagram = b"<134>1 t h sentinelpot - - - " + body.encode()
+            blocklist.parse_forwarded(datagram)
+            parsed = alert.parse_forwarded(datagram)
+            if parsed:
+                assert (parsed[0]["detail"] + parsed[0]["user_agent"]).isascii()
+
+
 def test_silent_sensor_raises_an_alert(tmp):
     hook = Webhook()
     a = alert.Alerter(alert.Config.load(str(write_conf(tmp, webhook=hook.url, sensor=["10.0.0.1", "10.0.0.2"], max_alerts_per_hour=1))), now=1000)

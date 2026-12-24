@@ -1,6 +1,6 @@
 [package]
 name = "sentinelpot"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Lightweight low-interaction TCP/HTTP honeypot sensor"
 license = "Apache-2.0"

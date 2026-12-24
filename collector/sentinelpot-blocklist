@@ -20,6 +20,8 @@ until the configuration says `dry_run = no`.
 """
 import argparse
 import collections
+import contextlib
+import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -224,7 +226,7 @@ def parse_forwarded(datagram, key=None):
             body = datagram.split(UNSIGNED, 1)[1]
         event = json.loads(body.decode("ascii"))
         return int(event["time"]), str(event["src"]), str(event["kind"]), mac
-    except (ValueError, IndexError, KeyError, TypeError, UnicodeDecodeError):
+    except (ValueError, IndexError, KeyError, TypeError, OverflowError, RecursionError):
         return None
 
 
@@ -248,10 +250,38 @@ class Blocklist:
         self.throttled = False
         # Dry-run decisions are kept apart, so going live starts from what ufw really holds.
         self.path = config.state + (".dry-run" if config.dry_run else "")
-        self._load()
+        self.version = None                       # identifies the state file as last read or written
+        with self.locked():
+            pass
 
     # -- state -----------------------------------------------------------
+    @contextlib.contextmanager
+    def locked(self):
+        """Hold the state for a change. The service, cron runs and --unblock or --flush
+        may overlap, so first take over what another process wrote, and write the
+        result before letting go. That also means a crash cannot orphan a ufw rule."""
+        os.makedirs(os.path.dirname(self.path) or ".", mode=0o700, exist_ok=True)
+        with open(self.path + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if self._version() != self.version:
+                hits = self.hits
+                self.blocks, self.hits = {}, collections.OrderedDict()
+                self._load()
+                self.hits.update(hits)
+            try:
+                yield
+            finally:
+                self.save()
+
+    def _version(self):
+        try:
+            status = os.stat(self.path)
+            return status.st_ino, status.st_mtime_ns, status.st_size
+        except FileNotFoundError:
+            return None
+
     def _load(self):
+        self.version = self._version()
         try:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
@@ -259,7 +289,7 @@ class Blocklist:
                 self.blocks[str(ipaddress.ip_address(address))] = int(expiry)
             for address, times in data.get("hits", {}).items():
                 self.hits[str(ipaddress.ip_address(address))] = [int(t) for t in times][-self.config.threshold:]
-            self.seen_until = int(data.get("seen_until", 0))
+            self.seen_until = max(self.seen_until, int(data.get("seen_until", 0)))
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError, AttributeError) as e:
@@ -267,37 +297,42 @@ class Blocklist:
             raise ConfigError(f"state file {self.path} is unreadable ({e}); fix or remove it, then run --flush")
 
     def save(self):
+        """Called with the lock held. A full disk is reported, not fatal; the next change tries again."""
         if not self.dirty:
             return
         directory = os.path.dirname(self.path) or "."
-        os.makedirs(directory, mode=0o700, exist_ok=True)
         data = {"blocks": self.blocks, "hits": self.hits, "seen_until": self.seen_until}
-        fd, temporary = tempfile.mkstemp(dir=directory, prefix=".state-")
+        temporary = None
         try:
+            fd, temporary = tempfile.mkstemp(dir=directory, prefix=".state-")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f)
             os.replace(temporary, self.path)
-        except OSError:
-            os.unlink(temporary)
-            raise
+        except OSError as e:
+            log(f"cannot save {self.path}: {e}")
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
+            return
+        self.version = self._version()
         self.dirty = False
 
     # -- firewall --------------------------------------------------------
     def _ufw(self, *arguments):
-        """Run ufw without a shell. Returns True on success."""
+        """Run ufw without a shell. Returns its output (never empty) on success, else None."""
         if self.config.dry_run:
             log(f"dry-run: would run ufw {' '.join(arguments)}")
-            return True
+            return "dry-run"
         try:
-            result = subprocess.run([self.config.ufw, *arguments], capture_output=True, text=True, timeout=60)
+            result = subprocess.run([self.config.ufw, *arguments], capture_output=True, text=True, timeout=60,
+                                    env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"})  # its messages are read below
         except (OSError, subprocess.SubprocessError) as e:
             log(f"ufw {' '.join(arguments)}: {e}")
-            return False
+            return None
         output = (result.stdout + result.stderr).strip()
         if result.returncode != 0 or "ERROR" in output:
             log(f"ufw {' '.join(arguments)} failed: {output}")
-            return False
-        return True
+            return None
+        return output or "done"
 
     def _protected(self, address):
         """Why this address must never be blocked, or None."""
@@ -331,7 +366,11 @@ class Blocklist:
                 return
         # prepend, not insert: the rule must come before any `allow`, and
         # ufw's prepend picks the right position for IPv4 and IPv6 alike.
-        if self._ufw("prepend", "deny", "from", text, "comment", COMMENT):
+        output = self._ufw("prepend", "deny", "from", text, "comment", COMMENT)
+        if output and "existing rule" in output:
+            # Someone banned it by hand. Adopting that rule would delete it when our block ends.
+            log(f"{text} already has a ufw rule of its own; leaving that alone")
+        elif output:
             self.blocks[text] = expiry
             self.recent.append(now)
             self.dirty = True
@@ -377,7 +416,8 @@ class Blocklist:
         times.append(when)
         self.dirty = True
         if kind == "ratelimited" or len(times) >= self.config.threshold:
-            self.block(address, now, f"{len(times)} honeypot records, last kind {kind}")
+            with self.locked():
+                self.block(address, now, f"{len(times)} honeypot records, last kind {kind}")
             return
         self.hits[text] = times[-self.config.threshold:]
         while len(self.hits) > MAX_TRACKED:
@@ -434,20 +474,22 @@ def serve(blocklist):
                 blocklist.observe(when, source, kind, now)
         if time.monotonic() - housekeeping >= 30:
             housekeeping = time.monotonic()
-            blocklist.expire(now)
-            blocklist.save()
+            with blocklist.locked():
+                blocklist.expire(now)
             for mac in [m for m, when in replayed.items() if when < now - MAX_CLOCK_SKEW]:
                 del replayed[mac]
             if ignored:
                 log(f"ignored {ignored} datagram(s): malformed, not from a configured sensor, unsigned or badly signed, stale or repeated")
                 ignored = 0
-    blocklist.save()
+    with blocklist.locked():
+        pass
     log("stopped; existing blocks stay in place until they expire on the next run, or use --flush")
 
 
 def one_pass(blocklist, path):
     now = int(time.time())
-    blocklist.expire(now)
+    with blocklist.locked():
+        blocklist.expire(now)
     stream = sys.stdin if path == "-" else open(path, encoding="utf-8", errors="replace")
     newest, counted = blocklist.seen_until, 0
     with stream:
@@ -460,7 +502,8 @@ def one_pass(blocklist, path):
             blocklist.observe(min(record[0], now), record[1], record[2], now)
     if newest != blocklist.seen_until:
         blocklist.seen_until, blocklist.dirty = newest, True
-    blocklist.save()
+    with blocklist.locked():
+        pass
     log(f"processed {counted} new record(s); {len(blocklist.blocks)} block(s) in place{' (dry run)' if blocklist.config.dry_run else ''}")
 
 
@@ -488,14 +531,14 @@ def main():
             log(f"{len(blocklist.blocks)} block(s){' decided in dry-run mode; none are in ufw' if config.dry_run else ''}")
         elif arguments.unblock:
             text = str(ipaddress.ip_address(arguments.unblock))
-            done = blocklist.unblock(text, "requested")
-            blocklist.save()
+            with blocklist.locked():
+                done = blocklist.unblock(text, "requested")
             if not done:
                 log(f"{text} is not blocked by this tool")
                 return 1
         elif arguments.flush:
-            emptied = blocklist.flush()
-            blocklist.save()
+            with blocklist.locked():
+                emptied = blocklist.flush()
             return 0 if emptied else 1
         elif arguments.journal:
             one_pass(blocklist, arguments.journal)

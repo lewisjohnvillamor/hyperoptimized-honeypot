@@ -33,6 +33,7 @@ It will not help if your server sits behind a load balancer, CDN or reverse prox
 | Never blocks | Allowlisted networks, private, loopback, link-local and other non-public addresses, this server's own addresses, and the sensors. |
 | Bounded | At most 500 blocks (configurable to 5,000) and at most 30 new blocks a minute. When full, the block closest to expiry makes room. |
 | Only touches its own rules | It adds rules tagged with the comment `sentinelpot` and removes only addresses recorded in its state file. Your other `ufw` rules are never modified. |
+| Your own bans | If you already have a `ufw deny from` rule for an address, the tool leaves it alone and never removes it. |
 | Rule position | Rules are added with `ufw prepend`, so they take effect ahead of your `allow` rules. |
 | Existing connections | A block stops new connections. A connection already open when the block lands is not cut. |
 

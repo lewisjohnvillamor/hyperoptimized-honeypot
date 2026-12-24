@@ -124,6 +124,47 @@ def test_ufw_failure_is_not_recorded_as_a_block(tmp):
     assert "failed" in result.stderr and bench.state()["blocks"] == {}
 
 
+def test_a_ban_made_by_hand_is_never_adopted(tmp):
+    bench = Bench(tmp)
+    fake = bench.tmp / "ufw"
+    fake.write_text(fake.read_text().replace("Rules updated", "Skipping inserting existing rule"))
+    result = bench.journal([(1, A, "ratelimited")])
+    assert "leaving that alone" in result.stderr and bench.state()["blocks"] == {}
+    assert bench.run("--flush").returncode == 0 and not any("delete" in c for c in bench.ufw())
+
+
+def test_commands_and_the_running_service_agree(tmp):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    bench = Bench(tmp, listen=f"127.0.0.1:{port}", sensor="127.0.0.1", threshold=1)
+    daemon = subprocess.Popen([sys.executable, TOOL, "--config", str(bench.conf)], stderr=subprocess.DEVNULL)
+
+    def hit(source, calls):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.sendto(b"<134>1 t h sentinelpot - - - " + json.dumps({"time": int(time.time()), "src": source, "kind": "http"}).encode(), ("127.0.0.1", port))
+        for _ in range(30):
+            if len(bench.ufw()) >= calls:
+                break
+            time.sleep(.1)
+        time.sleep(.2)
+    try:
+        time.sleep(1)
+        hit(A, 1)
+        assert A in bench.run("--list").stdout, "a block is on disk at once, so a crash cannot orphan its rule"
+        assert bench.run("--unblock", A).returncode == 0
+        hit(B, 3)
+        assert list(bench.state()["blocks"]) == [B], "the service must not resurrect what a command removed"
+        hit(A, 4)
+        assert sorted(bench.state()["blocks"]) == sorted([A, B]), "and can block it again"
+        daemon.kill()
+        daemon.wait()
+        assert sorted(bench.state()["blocks"]) == sorted([A, B])
+    finally:
+        daemon.kill()
+        daemon.wait()
+
+
 def test_flush_removes_everything(tmp):
     bench = Bench(tmp)
     bench.journal([(1, A, "ratelimited"), (1, B, "ratelimited")])

@@ -179,9 +179,13 @@ fn login7(data: &[u8]) -> Option<[String; 3]> {
     Some([field(36)?, field(40)?, field(48)?])
 }
 
+/// The body that arrived with an HTTP request's headers. `None` if this is not a complete header.
+fn http_body(data: &[u8]) -> Option<&[u8]> {
+    Some(&data[find(data, b"\r\n\r\n")? + 4..])
+}
+
 /// The account name from a submitted sign-in form.
-fn form_user(data: &[u8]) -> Option<String> {
-    let body = &data[find(data, b"\r\n\r\n")? + 4..];
+fn form_user(body: &[u8]) -> Option<String> {
     for pair in body.split(|&b| b == b'&') {
         let Some(at) = pair.iter().position(|&b| b == b'=') else { continue };
         let known: [&[u8]; 7] = [b"username", b"user", b"login", b"email", b"log", b"user_login", b"name"];
@@ -214,10 +218,24 @@ pub fn identity(persona: Persona, stage: u8, data: &[u8]) -> Option<String> {
     let until = |raw: &[u8], stop: &[u8]| text(&raw[..raw.iter().position(|b| stop.contains(b)).unwrap_or(raw.len())]);
     let fields: Vec<(&str, String)> = match persona {
         Persona::Ftp if starts_with_ignore_case(data, b"USER ") => vec![("user", until(&data[5..], b"\r\n"))],
-        Persona::Telnet if stage == 0 => vec![("user", text(&telnet_line(data)?))],
-        Persona::Mysql => vec![("user", text(mysql_user(data)?))],
+        Persona::Telnet if stage == 0 => {
+            // Scanners speak HTTP, TLS or SSH to every port; that is not someone logging in.
+            let line = telnet_line(data)?;
+            if is_http(&line) || line.starts_with(b"SSH-") || line.iter().any(|&b| b < 0x20) {
+                return None;
+            }
+            vec![("user", text(&line))]
+        }
+        Persona::Mysql => {
+            // Only a packet with a true length and the right sequence number is a login.
+            if u32_at(data, 0)? != 0x0100_0000 | (data.len() as u32 - 4) {
+                return None;
+            }
+            vec![("user", text(mysql_user(data)?))]
+        }
         Persona::Rdp => vec![("user", until(&data[find(data, b"mstshash=")? + 9..], b"\r\n"))],
-        Persona::WebLogin if data.starts_with(b"POST ") => vec![("user", form_user(data)?)],
+        Persona::WebLogin if stage > 0 => vec![("user", form_user(data)?)],
+        Persona::WebLogin if data.starts_with(b"POST ") => vec![("user", form_user(http_body(data)?)?)],
         Persona::Postgres if data.get(4..8) == Some(&[0, 3, 0, 0]) => {
             let mut values = data[8..].split(|&b| b == 0);
             let mut fields = Vec::new();
@@ -258,9 +276,9 @@ fn mysql_user(data: &[u8]) -> Option<&[u8]> {
     Some(&rest[..rest.iter().position(|&b| b == 0)?.min(32)])
 }
 
-fn web_login(data: &[u8], cx: &Context, out: &mut Vec<u8>) {
+fn web_login(data: &[u8], stage: u8, cx: &Context, out: &mut Vec<u8>) {
     let path = data.split(|&b| b == b' ').nth(1).unwrap_or(b"");
-    let post = data.starts_with(b"POST ");
+    let post = stage > 0 || data.starts_with(b"POST ");
     let page = [&b"/login"[..], b"/admin", b"/index", b"/signin", b"/?"].iter().any(|p| path.starts_with(p)) || path == b"/";
     if !post && !page {
         out.extend_from_slice(b"HTTP/1.1 404 Not Found\r\nServer: nginx\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -288,8 +306,12 @@ pub fn reply(persona: Persona, step: u8, data: &[u8], cx: &Context, out: &mut Ve
             Next::Close
         }
         Persona::WebLogin => {
-            if is_http(data) {
-                web_login(data, cx, out);
+            // Many clients send a form's headers and its body separately: wait for the body.
+            if step == 0 && data.starts_with(b"POST ") && http_body(data).is_none_or(|body| body.is_empty()) {
+                return Next::Continue;
+            }
+            if step > 0 || is_http(data) {
+                web_login(data, step, cx, out);
             }
             Next::Close
         }
@@ -560,6 +582,10 @@ mod tests {
         assert_eq!(who(Persona::Telnet, 1, b"hunter2\r\n"), None);
         assert_eq!(who(Persona::Rdp, 0, b"\x03\0\0*%\xe0\0\0\0\0\0Cookie: mstshash=CORP\\amy\r\n\x01").unwrap(), "user=\"CORP\\amy\"");
         assert_eq!(who(Persona::WebLogin, 0, b"POST /login HTTP/1.1\r\n\r\npassword=hunter2&username=a%40b.c+d").unwrap(), "user=\"a@b.c d\"");
+        assert_eq!(who(Persona::WebLogin, 1, b"password=hunter2&user=jo").unwrap(), "user=\"jo\"");
+        for stray in [&b"GET / HTTP/1.1\r\n\r\n"[..], b"\x16\x03\x01\x02\0\x01\0", b"SSH-2.0-Go\r\n", b"GET / HTTP/1.1\r\nHost: aaaaaaaaaaaaaaaaaaaaaaaa\r\n\0"] {
+            assert_eq!((who(Persona::Telnet, 0, stray), who(Persona::Mysql, 0, stray)), (None, None), "a scan is not a login");
+        }
         assert_eq!(who(Persona::Postgres, 1, b"\0\0\0\x20\0\x03\0\0user\0eve\0database\0hr\0\0").unwrap(), "user=\"eve\" database=\"hr\"");
         assert_eq!(who(Persona::Ftp, 0, b"USER x\" host=\"y\r\n").unwrap(), "user=\"x' host='y\"", "a value cannot fake another field");
     }

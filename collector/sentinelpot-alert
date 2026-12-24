@@ -224,6 +224,11 @@ def log(message):
     print(message, file=sys.stderr, flush=True)
 
 
+def printable(value):
+    """Sensors send printable ASCII only; anything else is forged or damaged."""
+    return re.sub(r"[^ -~]", "?", str(value))
+
+
 def parse_forwarded(datagram, key=None):
     """The record as a dict plus its mac (None when unsigned), or None if unacceptable.
 
@@ -246,11 +251,11 @@ def parse_forwarded(datagram, key=None):
             "dst_port": int(event["dst_port"]),
             "kind": str(event["kind"]),
             "bytes": int(event["bytes"]),
-            "detail": str(event.get("detail", ""))[:1100],
-            "user_agent": str(event.get("user_agent", ""))[:700],
+            "detail": printable(event.get("detail", ""))[:1100],
+            "user_agent": printable(event.get("user_agent", ""))[:700],
         }
         return (record, mac) if record["kind"] in KINDS + ("heartbeat",) else None
-    except (ValueError, IndexError, KeyError, TypeError, UnicodeDecodeError):
+    except (ValueError, IndexError, KeyError, TypeError, OverflowError, RecursionError):
         return None
 
 

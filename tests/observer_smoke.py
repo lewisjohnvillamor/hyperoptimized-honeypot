@@ -258,6 +258,27 @@ def test_logins_name_the_account_not_the_password(tmp):
         assert "bob" not in (pathlib.Path(tmp) / "none.log").read_text(), "capture = none keeps no names"
 
 
+def test_scans_floods_and_split_forms(tmp):
+    import http.client
+    with observer(tmp, {"rate_limit_per_minute": 5}, ("ftp", "weblogin", "telnet")) as (ports, journal, _):
+        ftp, web, telnet = ports
+        client = http.client.HTTPConnection("127.0.0.1", web, timeout=3)
+        client.request("POST", "/login", b"username=split&password=SecretPw1")   # headers and body in separate packets
+        assert client.getresponse().status == 401
+        for stray in (b"GET / HTTP/1.1\r\n\r\n", b"\x16\x03\x01\x02\x00\x01\x00"):
+            exchange(telnet, stray)
+        for _ in range(20):
+            exchange(ftp, b"NOOP\r\n")
+        with socket.create_connection(("127.0.0.1", ftp), timeout=3) as s:
+            s.recv(64)
+            s.sendall(b"USER planted\r\n")
+            s.recv(64)
+        time.sleep(.2)
+        text = journal.read_text()
+        logins = [line.split("\t")[6] for line in text.splitlines() if line.split("\t")[4] == "login"]
+        assert logins == ['user="split"', 'user="planted"'] and "ratelimited" in text, logins
+
+
 def test_heartbeats_are_sent_and_not_journaled(tmp):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as collector:
         collector.bind(("127.0.0.1", 0))

@@ -8,7 +8,7 @@ const SLOTS: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct Entry {
-    source: Option<IpAddr>,
+    source: Option<(IpAddr, bool)>,
     minute: u64,
     count: u32,
 }
@@ -35,7 +35,10 @@ impl Limiter {
         Self { table: vec![Entry { source: None, minute: 0, count: 0 }; SLOTS], keys: RandomState::new(), limit }
     }
 
-    pub fn admit(&mut self, source: IpAddr, minute: u64) -> Admit {
+    /// Logins are counted apart, so that a burst of empty connections cannot
+    /// use up the budget and hide the one attempt that matters.
+    pub fn admit(&mut self, source: IpAddr, login: bool, minute: u64) -> Admit {
+        let source = (source, login);
         if self.limit == 0 {
             return Admit::Yes;
         }
@@ -61,11 +64,12 @@ mod tests {
     fn budget_is_per_source_and_per_minute() {
         let mut limiter = Limiter::new(2);
         let (a, b): (IpAddr, IpAddr) = ("203.0.113.1".parse().unwrap(), "2001:db8::2".parse().unwrap());
-        assert_eq!([limiter.admit(a, 1), limiter.admit(a, 1)], [Admit::Yes, Admit::Yes]);
-        assert_eq!([limiter.admit(a, 1), limiter.admit(a, 1)], [Admit::Marker, Admit::No]);
-        assert_eq!(limiter.admit(b, 1), Admit::Yes);
-        assert_eq!(limiter.admit(a, 2), Admit::Yes);
+        assert_eq!([limiter.admit(a, false, 1), limiter.admit(a, false, 1)], [Admit::Yes, Admit::Yes]);
+        assert_eq!([limiter.admit(a, false, 1), limiter.admit(a, false, 1)], [Admit::Marker, Admit::No]);
+        assert_eq!(limiter.admit(a, true, 1), Admit::Yes, "a flood does not hide a login");
+        assert_eq!(limiter.admit(b, false, 1), Admit::Yes);
+        assert_eq!(limiter.admit(a, false, 2), Admit::Yes);
         let mut unlimited = Limiter::new(0);
-        assert!((0..1000).all(|_| unlimited.admit(a, 1) == Admit::Yes));
+        assert!((0..1000).all(|_| unlimited.admit(a, false, 1) == Admit::Yes));
     }
 }
