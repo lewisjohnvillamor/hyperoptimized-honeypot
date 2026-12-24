@@ -937,7 +937,7 @@ mod tests {
 
     #[test]
     fn windows_services_answer_as_a_current_server() {
-        let rdp = |data: &[u8]| Talk::new(Persona::Rdp).say(data).0.bytes().count();
+        let rdp = |data: &[u8]| Talk::new(Persona::Rdp).say(data).0.len();
         let offer = |protocols: u8| [&b"\x03\0\0\x13\x0e\xe0\0\0\0\0\0\x01\0\x08\0"[..], &[protocols, 0, 0, 0]].concat();
         let answer = |p| Talk::new(Persona::Rdp).say(&offer(p)).0.chars().map(|c| c as u8).skip(11).collect::<Vec<u8>>();
         assert_eq!(answer(3), [2, 0x1f, 8, 0, 2, 0, 0, 0]);

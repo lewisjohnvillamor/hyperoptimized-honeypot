@@ -489,7 +489,7 @@ impl Aes {
         };
         extra.chunks(16).for_each(&mut mix);
         sealed.chunks(16).for_each(&mut mix);
-        mix(&((extra.len() as u128 * 8) << 64 | sealed.len() as u128 * 8).to_be_bytes());
+        mix(&(((extra.len() as u128 * 8) << 64) | (sealed.len() as u128 * 8)).to_be_bytes());
         (y ^ u128::from_be_bytes(self.encrypt(iv.to_be_bytes()))).to_be_bytes()
     }
 }

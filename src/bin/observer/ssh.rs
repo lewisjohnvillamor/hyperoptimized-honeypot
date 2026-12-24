@@ -183,7 +183,7 @@ impl Ssh {
         }
         let length = u32::from_be_bytes(head) as usize;
         let (block, apart) = (self.receive.block(), self.receive.length_apart());
-        if !(5..=LONGEST).contains(&length) || (length + if apart { 0 } else { 4 }) % block != 0 {
+        if !(5..=LONGEST).contains(&length) || !(length + if apart { 0 } else { 4 }).is_multiple_of(block) {
             return Err(());
         }
         let end = 4 + length;
