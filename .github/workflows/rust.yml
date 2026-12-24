@@ -63,13 +63,13 @@ jobs:
       - run: docker build -t sentinelpot .
       - name: Run it locked down and check it records
         run: |
-          docker run -d --name s --read-only --cap-drop ALL --security-opt no-new-privileges -p 127.0.0.1:8080:80 -p 127.0.0.1:4450:445 sentinelpot
+          docker run -d --name sensor --read-only --cap-drop ALL --security-opt no-new-privileges -p 127.0.0.1:8080:80 -p 127.0.0.1:4450:445 sentinelpot
           sleep 2
           curl -fsS http://127.0.0.1:8080/ | grep -q "fs02 administration"
           curl -s -o /dev/null -d 'username=ci-user&password=nope' http://127.0.0.1:8080/login
           sleep 1
-          docker logs s
-          docker exec s /status /var/lib/sentinelpot/events.log | tee out.txt
+          docker logs sensor
+          docker exec sensor /status /var/lib/sentinelpot/events.log | tee out.txt
           grep -q 'user="ci-user"' out.txt
           docker image ls sentinelpot
   packages:
