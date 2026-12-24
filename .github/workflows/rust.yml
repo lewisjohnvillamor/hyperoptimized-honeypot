@@ -15,6 +15,8 @@ jobs:
         run: cargo build --release --locked --bins
       - name: Unit tests
         run: cargo test --release --locked
+      - name: Install a real SMB client for the tests
+        run: sudo apt-get update -q && sudo apt-get install -y -q smbclient >/dev/null
       - name: Observer integration tests
         run: python3 tests/observer_smoke.py
       - name: Collector tests (blocklist and alert)
@@ -53,6 +55,23 @@ jobs:
           sleep 10
           cat sensor.log
           grep -q 'connections_total=20 ' sensor.log
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t sentinelpot .
+      - name: Run it locked down and check it records
+        run: |
+          docker run -d --name s --read-only --cap-drop ALL --security-opt no-new-privileges -p 127.0.0.1:8080:80 -p 127.0.0.1:4450:445 sentinelpot
+          sleep 2
+          curl -fsS http://127.0.0.1:8080/ | grep -q "fs02 administration"
+          curl -s -o /dev/null -d 'username=ci-user&password=nope' http://127.0.0.1:8080/login
+          sleep 1
+          docker logs s
+          docker exec s /status /var/lib/sentinelpot/events.log | tee out.txt
+          grep -q 'user="ci-user"' out.txt
+          docker image ls sentinelpot
   packages:
     # A fresh runner has systemd running, so the services are started for real here.
     runs-on: ubuntu-latest

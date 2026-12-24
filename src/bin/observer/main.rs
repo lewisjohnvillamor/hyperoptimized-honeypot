@@ -13,6 +13,7 @@ mod forward;
 mod journal;
 mod limiter;
 mod persona;
+mod smb2;
 
 use config::{Capture, Command, Config};
 use persona::{Context, Next, Persona, MAX_STEPS};
@@ -100,13 +101,6 @@ struct Peer {
 
 impl Log {
     fn record(&mut self, stamp: u64, peer: &Peer, kind: Kind, data: &[u8]) {
-        let (name, data) = match self.limiter.admit(peer.address, stamp / 60) {
-            Admit::Yes => (kind.name(), data),
-            Admit::Marker => ("ratelimited", &[][..]),
-            Admit::No => return,
-        };
-        self.line.clear();
-        let _ = write!(self.line, "{stamp}\t{}\t{}\t{}\t{name}\t{}\t", peer.address, peer.port, peer.local_port, data.len());
         let (detail, agent): (&[u8], &[u8]) = match (self.capture, kind) {
             (Capture::None, _) => (b"", b""),
             (_, Kind::Http) => (first_line(data), user_agent(data)),
@@ -114,8 +108,20 @@ impl Log {
             (Capture::Prefix, _) => (data, b""),
             (Capture::Summary, _) => (b"", b""),
         };
+        self.write(stamp, peer, kind.name(), data.len(), (detail, if kind == Kind::Http { 256 } else { 64 }), agent);
+    }
+
+    /// Journal and forward one record, within the source's budget. `detail` comes with its length limit.
+    fn write(&mut self, stamp: u64, peer: &Peer, name: &str, bytes: usize, detail: (&[u8], usize), agent: &[u8]) {
+        let (name, bytes, detail, agent) = match self.limiter.admit(peer.address, stamp / 60) {
+            Admit::Yes => (name, bytes, detail, agent),
+            Admit::Marker => ("ratelimited", 0, (&b""[..], 0), &b""[..]),
+            Admit::No => return,
+        };
+        self.line.clear();
+        let _ = write!(self.line, "{stamp}\t{}\t{}\t{}\t{name}\t{bytes}\t", peer.address, peer.port, peer.local_port);
         let detail_at = self.line.len();
-        escape_into(&mut self.line, detail, if kind == Kind::Http { 256 } else { 64 });
+        escape_into(&mut self.line, detail.0, detail.1);
         let agent_at = self.line.len() + 1;
         self.line.push(b'\t');
         escape_into(&mut self.line, agent, 160);
@@ -132,7 +138,7 @@ impl Log {
                 source_port: peer.port,
                 local_port: peer.local_port,
                 kind: name,
-                bytes: data.len(),
+                bytes,
                 detail: &self.line[detail_at..agent_at - 1],
                 user_agent: &self.line[agent_at..self.line.len() - 1],
             };
@@ -166,13 +172,15 @@ struct Session {
     generation: u32,
     /// Client messages answered so far.
     step: u8,
+    /// Where the persona's conversation stands; see `persona::Next`.
+    stage: u8,
     recorded: bool,
     listener: u16,
     port: u16,
     address: IpAddr,
 }
 
-const FREE: Session = Session { fd: -1, generation: 0, step: 0, recorded: false, listener: 0, port: 0, address: IpAddr::V4(Ipv4Addr::UNSPECIFIED) };
+const FREE: Session = Session { fd: -1, generation: 0, step: 0, stage: 0, recorded: false, listener: 0, port: 0, address: IpAddr::V4(Ipv4Addr::UNSPECIFIED) };
 
 struct Bound {
     socket: TcpListener,
@@ -197,6 +205,8 @@ struct Observer {
     keys: std::collections::hash_map::RandomState,
     accepted: u64,
     stamp: u64,
+    /// Interval between signs of life sent to the collector, and when the next is due.
+    heartbeat: Option<(Duration, Instant)>,
 }
 
 enum Step {
@@ -248,12 +258,13 @@ fn peer_of(storage: &libc::sockaddr_storage) -> (IpAddr, u16) {
 }
 
 impl Observer {
-    fn new(listeners: Vec<Bound>, log: Log, capacity: usize, timeout: Duration, host: String) -> io::Result<Self> {
+    fn new(listeners: Vec<Bound>, log: Log, capacity: usize, timeout: Duration, host: String, heartbeat: Duration) -> io::Result<Self> {
         // SAFETY: plain syscall, result checked below.
         let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epoll < 0 {
             return Err(io::Error::last_os_error());
         }
+        let log_forwards = log.forwarder.is_some();
         Ok(Self {
             epoll,
             listeners,
@@ -268,6 +279,7 @@ impl Observer {
             keys: std::collections::hash_map::RandomState::new(),
             accepted: 0,
             stamp: unix_seconds(),
+            heartbeat: (log_forwards && !heartbeat.is_zero()).then(|| (heartbeat, Instant::now())),
         })
     }
 
@@ -321,15 +333,21 @@ impl Observer {
         let data = &self.scratch[..n as usize];
         let session = &mut self.sessions[slot as usize];
         if !session.recorded {
-            // Only the first message is journaled; later ones may be passwords.
+            // Only the first message is journaled as such; later ones may be passwords.
             self.log.record(self.stamp, &peer, classify(data), data);
             session.recorded = true;
         }
         let persona = self.listeners[session.listener as usize].persona;
         let context = Context { host: &self.host, peer: peer.address, unix_seconds: self.stamp, nonce: std::hash::BuildHasher::hash_one(&self.keys, (self.accepted, slot, session.step)) };
         self.answer.clear();
-        let next = persona::reply(persona, session.step, data, &context, &mut self.answer);
+        if self.log.capture != Capture::None {
+            if let Some(who) = persona::identity(persona, session.stage, data) {
+                self.log.write(self.stamp, &peer, "login", data.len(), (who.as_bytes(), 400), b"");
+            }
+        }
+        let next = persona::reply(persona, session.stage, data, &context, &mut self.answer);
         session.step += 1;
+        session.stage += u8::from(next == Next::Continue);
         if !send_all(session.fd, &self.answer) || next == Next::Close || session.step >= MAX_STEPS {
             return Step::Close;
         }
@@ -399,7 +417,7 @@ impl Observer {
             };
             let generation = self.sessions[slot as usize].generation;
             let (address, port) = peer_of(&storage);
-            self.sessions[slot as usize] = Session { fd, generation, step: 0, recorded: false, listener: index as u16, port, address };
+            self.sessions[slot as usize] = Session { fd, generation, step: 0, stage: 0, recorded: false, listener: index as u16, port, address };
             self.accepted = self.accepted.wrapping_add(1);
             let context = Context { host: &self.host, peer: address, unix_seconds: self.stamp, nonce: std::hash::BuildHasher::hash_one(&self.keys, self.accepted) };
             self.answer.clear();
@@ -430,8 +448,18 @@ impl Observer {
         let mut pending: Vec<usize> = Vec::with_capacity(self.listeners.len());
         loop {
             self.log.flush(self.stamp);
-            let timeout = match self.deadlines.front() {
-                Some(&(_, _, deadline)) => deadline.saturating_duration_since(Instant::now()).as_millis().min(3_600_000) as i32 + 1,
+            if let (Some((interval, due)), Some(forwarder)) = (&mut self.heartbeat, &mut self.log.forwarder) {
+                let now = Instant::now();
+                if now >= *due {
+                    *due = now + *interval;
+                    let detail = concat!("version=", env!("CARGO_PKG_VERSION"));
+                    let nobody = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+                    forwarder.send(&Fields { stamp: unix_seconds(), source: nobody, source_port: 0, local_port: 0, kind: "heartbeat", bytes: 0, detail: detail.as_bytes(), user_agent: b"-" });
+                }
+            }
+            let wake = self.deadlines.front().map(|d| d.2).into_iter().chain(self.heartbeat.map(|h| h.1)).min();
+            let timeout = match wake {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()).as_millis().min(3_600_000) as i32 + 1,
                 None => -1,
             };
             // SAFETY: `events` is valid for EVENT_BATCH entries.
@@ -594,7 +622,7 @@ fn serve(config: Config) -> Result<(), String> {
         last_complaint: 0,
         last_forward_complaint: 0,
     };
-    let mut observer = Observer::new(listeners, log, capacity, config.timeout, host).map_err(|e| e.to_string())?;
+    let mut observer = Observer::new(listeners, log, capacity, config.timeout, host, config.heartbeat).map_err(|e| e.to_string())?;
     observer.run().map_err(|e| e.to_string())
 }
 

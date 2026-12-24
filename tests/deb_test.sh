@@ -68,7 +68,8 @@ grep -q "# local edit" /etc/sentinelpot/observer.conf || fail "conffile edit los
 if $live; then
     step "live: sensor and alert services under systemd"
     received="$(mktemp)"
-    python3 - "$received" <<'PY' &
+    start_hook() {
+        python3 - "$received" <<'PY' &
 import http.server, sys
 out = sys.argv[1]
 class Hook(http.server.BaseHTTPRequestHandler):
@@ -79,7 +80,9 @@ class Hook(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
 http.server.HTTPServer(("127.0.0.1", 18080), Hook).serve_forever()
 PY
-    hook=$!
+        hook=$!
+    }
+    start_hook
     trap 'kill $hook 2>/dev/null || true' EXIT
     cat > /etc/sentinelpot/observer.conf <<'CONF'
 listen = 127.0.0.1:8089 http
@@ -131,6 +134,17 @@ assert any(r["value"] == "GET /ci-check HTTP/1.1" for r in s["top_requests"]), s
     grep -q "HONEYPOT HIT on ci" "$received" || fail "no alert reached the webhook"
     echo "connection -> journal -> signed record -> sentinelpot-alert -> webhook: ok"
 
+    step "live: an alert raised while the webhook is down survives a restart"
+    kill $hook; wait $hook 2>/dev/null || true
+    python3 -c '
+import socket
+s = socket.create_connection(("127.0.0.1", 21), 3); s.recv(64); s.sendall(b"USER ci-stolen\r\n"); s.recv(64)'
+    sleep 2
+    systemctl restart sentinelpot-alert
+    start_hook
+    for _ in $(seq 40); do grep -q ci-stolen "$received" && break; sleep .5; done
+    grep -q "HONEYPOT LOGIN" "$received" || fail "the alert was lost"
+
     step "live: blocklist service starts in dry-run"
     cat > /etc/sentinelpot/blocklist.conf <<'CONF'
 listen = 127.0.0.1:5514
@@ -158,7 +172,7 @@ fi
 step "purge removes services, files and data"
 apt_purge sentinelpot sentinelpot-alert sentinelpot-blocklist
 for f in /usr/bin/observer /usr/sbin/sentinelpot-alert /usr/sbin/sentinelpot-blocklist /etc/sentinelpot \
-         /var/lib/sentinelpot /var/lib/private/sentinelpot /var/lib/sentinelpot-blocklist \
+         /var/lib/sentinelpot /var/lib/private/sentinelpot /var/lib/sentinelpot-blocklist /var/lib/private/sentinelpot-alert \
          /etc/systemd/system/multi-user.target.wants/observer.service; do
     [ ! -e "$f" ] && [ ! -L "$f" ] || fail "$f left behind after purge"
 done

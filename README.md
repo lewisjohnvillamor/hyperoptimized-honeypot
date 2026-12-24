@@ -130,6 +130,7 @@ journal = /var/lib/sentinelpot/events.log
 | `rate_limit_per_minute` | `120` | Journal records per source address per minute. `0` disables. |
 | `forward = IP:PORT` | off | Also send each record to a syslog collector over UDP. See [Forward records](#forward-records). |
 | `forward_key_file = PATH` | off | Sign each forwarded record with the secret in this file. |
+| `heartbeat_seconds` | `60` | While forwarding, how often to tell the receiver the sensor is alive. `0` disables. |
 | `run_as = UID:GID` | `65534:65534` | Identity to switch to when started as root outside systemd. |
 
 Unknown settings and malformed values are errors with a line number; the observer refuses to start rather than guess.
@@ -139,27 +140,35 @@ Unknown settings and malformed values are errors with a line number; the observe
 | Persona | Usual port | Behaviour | Identified by `nmap -sV` as |
 |---|---|---|---|
 | `http` | 80, 8080 | Answers any HTTP request with an empty `404`. | http |
+| `weblogin` | 80, 8080 | A sign-in page titled with `hostname`; refuses every account. | not checked |
 | `ssh` | 22 | Sends an OpenSSH banner, so clients reply with their identification string. | OpenSSH 9.6p1 Ubuntu |
-| `telnet` | 23 | Sends a `login:` prompt. | telnet (unconfirmed) |
+| `telnet` | 23 | Asks for a login and a password, then says "Login incorrect". | telnet (unconfirmed) |
 | `ftp` | 21 | vsftpd banner; asks for a password, then refuses it. | vsftpd 3.0.5 |
 | `mysql` | 3306 | MySQL handshake with a fresh salt; answers a login with "Access denied". | MySQL 5.7.42 |
 | `postgres` | 5432 | Declines TLS, then reports "too many clients". | PostgreSQL DB 14.1 - 14.5 |
 | `redis` | 6379 | Answers every command with "NOAUTH Authentication required". | not labelled by nmap 7.94 |
-| `smb` | 445 | Answers SMB1 negotiation as a Windows workgroup server named after `hostname`. | Microsoft Windows 7 - 10 microsoft-ds |
+| `smb` | 445 | Negotiates SMB1 to SMB 3.1.1, issues an NTLM challenge, then refuses the login. Presents itself as `hostname`. | Microsoft Windows 7 - 10 microsoft-ds |
 | `rdp` | 3389 | Confirms the Remote Desktop connection request. | Microsoft Terminal Services |
-| `mssql` | 1433 | SQL Server pre-login response. | Microsoft SQL Server 2019 15.00.2000 |
+| `mssql` | 1433 | SQL Server pre-login, then "Login failed for user". | Microsoft SQL Server 2019 15.00.2000 |
 | `raw` | any | Sends nothing unprompted; still answers HTTP. | - |
 
-The last column is what nmap 7.94 reported against a running sensor. `psql`, `redis-cli`, a MySQL client library and Python's `ftplib` were also pointed at it and each reported an ordinary refusal from what it took to be a real server.
+The last column is what nmap 7.94 reported against a running sensor. `smbclient`, `psql`, `redis-cli`, Impacket, SQL Server and MySQL client libraries and Python's `ftplib` were also pointed at it and each reported an ordinary refusal from what it took to be a real server.
 
-Only the first thing a client sends is journaled. Later messages on the same connection, which is where passwords travel, are answered and discarded.
+**Login attempts are recorded by name, never by password.** When a client names an account over SMB, RDP, SQL Server, MySQL, PostgreSQL, FTP, telnet or the sign-in page, a second record of kind `login` follows, with whatever else the client reveals about itself:
+
+```text
+login  496  user="jdoe" domain="CORP" host="LAPTOP7"
+login  194  user="sa" host="laptop7" app="sqlcmd"
+```
+
+On an internal sensor this is the most useful line there is: it says whose credentials are in the wrong hands. Passwords and password hashes sent in the same exchange are answered and discarded. The first message of every connection is journaled; later ones are not, apart from the account name.
 
 **Capture levels** decide what is kept besides addresses, ports, kind and byte count:
 
 | Level | Keeps |
 |---|---|
 | `none` | Nothing else. |
-| `summary` | HTTP request line (256 bytes) and User-Agent (160 bytes); SSH identification string. Other headers, including `Authorization` and cookies, and all request bodies are never kept. |
+| `summary` | HTTP request line (256 bytes) and User-Agent (160 bytes); SSH identification string; account name of login attempts. Other headers, including `Authorization` and cookies, and all request bodies are never kept. |
 | `prefix` | Also the first 64 bytes of anything else. On a telnet port this is usually the username or password a bot typed. |
 
 ## Read the results
@@ -185,6 +194,7 @@ unix_seconds  source_ip  source_port  local_port  kind  bytes  detail  user_agen
 | `http`, `ssh`, `tls` | The first bytes looked like that protocol. |
 | `tcp` | The client sent something else. |
 | `silent` | The client connected and sent nothing (a port scan or banner grab). |
+| `login` | The client named an account; follows the connection's first record. |
 | `ratelimited` | This source used up its per-minute budget; written once, then nothing until the next minute. |
 
 `detail` and `user_agent` are attacker-controlled. Every byte outside printable ASCII, and the backslash, is written as `\xNN`, so a record cannot contain a tab, a newline or a terminal escape sequence. That makes the file safe to `cut`, `awk`, `grep` and `tail`:
@@ -243,6 +253,7 @@ What to know before relying on it:
 - **Delivery is best effort.** If the collector is down or slow, datagrams are dropped; the observer never waits and never retries. The local journal is always written and stays the record of truth.
 - **The per-source budget applies.** A flood against the sensor cannot be turned into a flood against the collector.
 - **Fields are the journal's, escaped the same way**, so `detail` and `user_agent` never contain control characters. Empty fields are empty strings.
+- **Heartbeats.** Once a minute the sensor also sends a record of kind `heartbeat`, with source `0.0.0.0`, so a receiver can tell "nothing happened" from "the sensor is dead". `sentinelpot-alert` does this for you. Heartbeats are not journaled.
 - **The destination is a numeric address.** The observer does not resolve names.
 
 ## Acting on detections
@@ -339,6 +350,17 @@ What the observer does to protect the host it runs on:
 5. **Decide what you are allowed to keep.** Source addresses are personal data in many jurisdictions. Use `capture = none` if in doubt, and avoid `prefix` unless you intend to keep typed credentials.
 6. **Keep the host patched.** The observer's hardening does not protect the rest of the machine.
 
+### Container
+
+```sh
+docker build -t sentinelpot .
+docker run -d --name sentinelpot --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -p 80:80 -p 445:445 -p 3389:3389 -v sentinelpot:/var/lib/sentinelpot sentinelpot
+docker exec sentinelpot /status /var/lib/sentinelpot/events.log
+```
+
+The image holds the static binaries and nothing else: no shell, no package manager, no root user. Mount your own file over `/etc/sentinelpot/observer.conf` to change what it listens on. Docker's default port publishing can hide the real source address in some setups (rootless mode, IPv6 to IPv4); check with a connection from another machine, and use `--network host` if it does.
+
 ### Without systemd
 
 ```sh
@@ -361,7 +383,7 @@ The integration tests cover each persona, journal escaping, capture levels, an i
 
 Build the Debian packages locally with `scripts/package-deb.sh` (add `aarch64-unknown-linux-musl` for ARM); they land in `dist/`. `sudo tests/deb_test.sh` installs, exercises and purges them, and on a machine with systemd running also starts the services and checks their sandboxing. Run it only on a disposable machine.
 
-Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.3.0 && git push origin v0.3.0`). The release workflow tests, builds the archives and Debian packages for both architectures, installs and runs the packages under systemd, and attaches everything with checksums.
+Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.4.0 && git push origin v0.4.0`). The release workflow tests, builds the archives and Debian packages for both architectures, installs and runs the packages under systemd, and attaches everything with checksums.
 
 `cargo build --release --features uring` also builds `sentinelpot-uring`, an experimental io_uring sensor that only counts connections. It is not installed and is the only code that uses the optional `io-uring` crate.
 
@@ -372,8 +394,8 @@ Licensed under the [Apache License 2.0](LICENSE). To report a vulnerability, see
 ## Known limits
 
 - Linux only, one thread, one process.
-- Low interaction: at most four short exchanges per connection, always ending in a refusal. No TLS handshake, shell, or successful login.
-- Personas are recognisable to a careful attacker. Versions and banners are fixed, the `smb` persona answers only SMB1 negotiation (SMB2-only clients get no reply), `rdp` closes after the first exchange, and an operating-system fingerprint of the machine will say Linux whatever the personas claim. Choose personas that tell one story per sensor.
+- Low interaction: at most six short exchanges per connection, always ending in a refusal. No TLS handshake, shell, or successful login.
+- Personas are recognisable to a careful attacker. Versions and banners are fixed, `ssh` closes before key exchange, so it learns no account names, `rdp` closes after the first exchange, and an operating-system fingerprint of the machine will say Linux whatever the personas claim. Choose personas that tell one story per sensor.
 - Release archives are built and tested for x86_64 and ARM64; the ARM64 build has only been run under emulation.
 - A request that arrives split across packets is classified from its first packet only.
 - The per-source budget is best-effort: it uses a fixed 4,096-entry table, so two sources that share an entry reset each other's count.

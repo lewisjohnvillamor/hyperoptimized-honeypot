@@ -32,6 +32,7 @@ struct Summary {
     sources: HashMap<String, u64>,
     requests: HashMap<String, u64>,
     agents: HashMap<String, u64>,
+    logins: HashMap<String, u64>,
 }
 
 fn bump(map: &mut HashMap<String, u64>, key: &str) {
@@ -60,6 +61,9 @@ fn scan(path: &Path, s: &mut Summary) -> io::Result<()> {
         bump(&mut s.kinds, r.kind);
         bump(&mut s.ports, &r.local_port.to_string());
         bump(&mut s.sources, r.source);
+        if r.kind == "login" {
+            bump(&mut s.logins, r.detail);
+        }
         if r.kind == "http" && r.detail != "-" {
             bump(&mut s.requests, r.detail);
         }
@@ -107,9 +111,9 @@ fn print_json(s: &Summary, top: usize) {
     let kinds: Vec<String> = KINDS.iter().map(|k| format!("\"{k}\":{}", s.kinds.get(*k).copied().unwrap_or(0))).collect();
     let time = |t: Option<u64>| t.map_or("null".to_string(), |t| t.to_string());
     println!(
-        "{{\"records\":{},\"invalid\":{},\"first\":{},\"last\":{},\"sources\":{},\"kinds\":{{{}}},\"ports\":{},\"top_sources\":{},\"top_requests\":{},\"top_user_agents\":{}}}",
+        "{{\"records\":{},\"invalid\":{},\"first\":{},\"last\":{},\"sources\":{},\"kinds\":{{{}}},\"ports\":{},\"top_sources\":{},\"top_requests\":{},\"top_user_agents\":{},\"top_logins\":{}}}",
         s.records, s.invalid, time(s.first), time(s.last), s.sources.len(), kinds.join(","),
-        json_ranking(&s.ports, top), json_ranking(&s.sources, top), json_ranking(&s.requests, top), json_ranking(&s.agents, top)
+        json_ranking(&s.ports, top), json_ranking(&s.sources, top), json_ranking(&s.requests, top), json_ranking(&s.agents, top), json_ranking(&s.logins, top)
     );
 }
 
@@ -129,6 +133,7 @@ fn print_text(s: &Summary, top: usize) {
     section("by kind", ranked(&s.kinds, usize::MAX));
     section("by local port", ranked(&s.ports, top));
     section("top sources", ranked(&s.sources, top));
+    section("top attempted logins", ranked(&s.logins, top));
     section("top HTTP requests", ranked(&s.requests, top));
     section("top user agents", ranked(&s.agents, top));
 }

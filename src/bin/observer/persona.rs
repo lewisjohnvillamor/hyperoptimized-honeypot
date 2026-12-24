@@ -4,11 +4,12 @@
 //!
 //! Every persona is low-interaction. It says enough to be recognised as the
 //! service by a scanner or a real client, refuses the login, and stops.
+use crate::smb2;
 use std::io::Write;
 use std::net::IpAddr;
 
 /// Exchanges allowed on one connection before it is closed regardless.
-pub const MAX_STEPS: u8 = 4;
+pub const MAX_STEPS: u8 = 6;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Persona {
@@ -16,7 +17,9 @@ pub enum Persona {
     Http,
     /// Sends an OpenSSH banner so clients reveal their identification string.
     Ssh,
-    /// Sends a login prompt.
+    /// A sign-in page that refuses every account.
+    WebLogin,
+    /// Prompts for a login and a password, then refuses them.
     Telnet,
     /// Sends nothing unprompted; still answers HTTP.
     Raw,
@@ -30,14 +33,15 @@ pub enum Persona {
     Redis,
     /// Remote Desktop: confirms the connection request.
     Rdp,
-    /// Windows file sharing: answers an SMB1 negotiate as a workgroup server.
+    /// Windows file sharing, SMB1 to SMB3: challenges the client, then refuses the login.
     Smb,
-    /// Microsoft SQL Server 2019 pre-login response.
+    /// Microsoft SQL Server 2019: pre-login, then refuses the login.
     Mssql,
 }
 
-pub const ALL: [(Persona, &str); 11] = [
+pub const ALL: [(Persona, &str); 12] = [
     (Persona::Http, "http"),
+    (Persona::WebLogin, "weblogin"),
     (Persona::Ssh, "ssh"),
     (Persona::Telnet, "telnet"),
     (Persona::Raw, "raw"),
@@ -72,7 +76,10 @@ pub struct Context<'a> {
 #[derive(PartialEq, Debug)]
 pub enum Next {
     Close,
+    /// Stay open and move to the next stage of the conversation.
     Continue,
+    /// Stay open at the same stage: the message carried nothing to act on.
+    Stay,
 }
 
 const HTTP_404: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -129,7 +136,148 @@ pub fn greet(persona: Persona, cx: &Context, out: &mut Vec<u8>) {
     }
 }
 
-/// The persona's answer to the client's `step`-th message. Appends to `out`
+pub fn u16_at(data: &[u8], at: usize) -> Option<u16> {
+    data.get(at..at.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+
+pub fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    data.get(at..at.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+pub fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
+    data.windows(needle.len()).position(|w| w == needle)
+}
+
+pub fn from_utf16(raw: &[u8]) -> String {
+    char::decode_utf16(raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))).map(|c| c.unwrap_or('?')).collect()
+}
+
+/// The first line of what a telnet client typed, without option negotiation. `None` if it only negotiated.
+fn telnet_line(data: &[u8]) -> Option<Vec<u8>> {
+    let (mut line, mut at) = (Vec::new(), 0);
+    while at < data.len() {
+        match data[at] {
+            0xff if data.get(at + 1) == Some(&0xfa) => at += find(&data[at..], &[0xff, 0xf0]).map_or(data.len(), |n| n + 2),
+            0xff => at += if matches!(data.get(at + 1), Some(0xfb..=0xfe)) { 3 } else { 2 },
+            b'\r' | b'\n' => return Some(line),
+            byte => {
+                line.push(byte);
+                at += 1;
+            }
+        }
+    }
+    if line.is_empty() { None } else { Some(line) }
+}
+
+/// Host, user and application name from a SQL Server LOGIN7 packet.
+fn login7(data: &[u8]) -> Option<[String; 3]> {
+    let body = data.get(8..).filter(|_| data[0] == 0x10)?;
+    let field = |at: usize| -> Option<String> {
+        let start = u16_at(body, at)? as usize;
+        Some(from_utf16(body.get(start..start + (u16_at(body, at + 2)? as usize).min(128) * 2)?))
+    };
+    Some([field(36)?, field(40)?, field(48)?])
+}
+
+/// The account name from a submitted sign-in form.
+fn form_user(data: &[u8]) -> Option<String> {
+    let body = &data[find(data, b"\r\n\r\n")? + 4..];
+    for pair in body.split(|&b| b == b'&') {
+        let Some(at) = pair.iter().position(|&b| b == b'=') else { continue };
+        let known: [&[u8]; 7] = [b"username", b"user", b"login", b"email", b"log", b"user_login", b"name"];
+        if !known.iter().any(|n| pair[..at].eq_ignore_ascii_case(n)) {
+            continue;
+        }
+        let (raw, mut text, mut i) = (&pair[at + 1..], Vec::new(), 0);
+        while i < raw.len() {
+            let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+            match (raw[i], hex(raw.get(i + 1)), hex(raw.get(i + 2))) {
+                (b'%', Some(high), Some(low)) => {
+                    text.push((high * 16 + low) as u8);
+                    i += 2;
+                }
+                (b'+', ..) => text.push(b' '),
+                (byte, ..) => text.push(byte),
+            }
+            i += 1;
+        }
+        return Some(String::from_utf8_lossy(&text).into_owned());
+    }
+    None
+}
+
+/// Who the client says it is, when this message carries a login: `user="..."`,
+/// plus the client's own domain, machine or program name where the protocol
+/// sends one. Passwords and password hashes are never looked at.
+pub fn identity(persona: Persona, stage: u8, data: &[u8]) -> Option<String> {
+    let text = |raw: &[u8]| String::from_utf8_lossy(raw).into_owned();
+    let until = |raw: &[u8], stop: &[u8]| text(&raw[..raw.iter().position(|b| stop.contains(b)).unwrap_or(raw.len())]);
+    let fields: Vec<(&str, String)> = match persona {
+        Persona::Ftp if starts_with_ignore_case(data, b"USER ") => vec![("user", until(&data[5..], b"\r\n"))],
+        Persona::Telnet if stage == 0 => vec![("user", text(&telnet_line(data)?))],
+        Persona::Mysql => vec![("user", text(mysql_user(data)?))],
+        Persona::Rdp => vec![("user", until(&data[find(data, b"mstshash=")? + 9..], b"\r\n"))],
+        Persona::WebLogin if data.starts_with(b"POST ") => vec![("user", form_user(data)?)],
+        Persona::Postgres if data.get(4..8) == Some(&[0, 3, 0, 0]) => {
+            let mut values = data[8..].split(|&b| b == 0);
+            let mut fields = Vec::new();
+            while let (Some(key), Some(value)) = (values.next(), values.next()) {
+                match key {
+                    b"user" => fields.insert(0, ("user", text(value))),
+                    b"database" => fields.push(("database", text(value))),
+                    b"application_name" => fields.push(("app", text(value))),
+                    _ => {}
+                }
+            }
+            fields
+        }
+        Persona::Mssql => {
+            let [host, user, app] = login7(data)?;
+            vec![("user", user), ("host", host), ("app", app)]
+        }
+        Persona::Smb => {
+            let [user, domain, host] = smb2::ntlm_identity(data)?;
+            vec![("user", user), ("domain", domain), ("host", host)]
+        }
+        _ => return None,
+    };
+    let mut out = String::new();
+    for (key, value) in fields {
+        // A quote inside a value must not be able to fake the next field.
+        let value: String = value.chars().take(64).map(|c| if c == '"' { '\'' } else { c }).collect();
+        if key == "user" || !value.is_empty() {
+            out += &format!("{}{key}=\"{value}\"", if out.is_empty() { "" } else { " " });
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The user name in a MySQL HandshakeResponse41: 4-byte packet header, 32 bytes of flags, then the name.
+fn mysql_user(data: &[u8]) -> Option<&[u8]> {
+    let rest = data.get(36..)?;
+    Some(&rest[..rest.iter().position(|&b| b == 0)?.min(32)])
+}
+
+fn web_login(data: &[u8], cx: &Context, out: &mut Vec<u8>) {
+    let path = data.split(|&b| b == b' ').nth(1).unwrap_or(b"");
+    let post = data.starts_with(b"POST ");
+    let page = [&b"/login"[..], b"/admin", b"/index", b"/signin", b"/?"].iter().any(|p| path.starts_with(p)) || path == b"/";
+    if !post && !page {
+        out.extend_from_slice(b"HTTP/1.1 404 Not Found\r\nServer: nginx\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let (status, notice) = if post { ("401 Unauthorized", "<p class=e>Incorrect username or password.</p>") } else { ("200 OK", "") };
+    let body = format!(
+        "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>{host} - Sign in</title><style>body{{font:15px sans-serif;background:#eef1f4;margin:0}}form{{background:#fff;width:300px;margin:12vh auto;padding:28px;border:1px solid #ccd3da}}h1{{font-size:19px;margin:0 0 18px}}input{{width:100%;box-sizing:border-box;padding:8px;margin:4px 0 14px}}button{{padding:8px 18px}}.e{{color:#a40000}}</style></head><body><form method=post action=/login><h1>{host} administration</h1>{notice}<label>Username<input name=username autofocus></label><label>Password<input name=password type=password></label><button>Sign in</button></form></body></html>\n",
+        host = cx.host
+    );
+    let _ = write!(out, "HTTP/1.1 {status}\r\nServer: nginx\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
+    if !data.starts_with(b"HEAD ") {
+        out.extend_from_slice(body.as_bytes());
+    }
+}
+
+/// The persona's answer to the client's message at `step`, the stage of the conversation. Appends to `out`
 /// (possibly nothing) and says whether the connection stays open.
 pub fn reply(persona: Persona, step: u8, data: &[u8], cx: &Context, out: &mut Vec<u8>) -> Next {
     match persona {
@@ -139,7 +287,24 @@ pub fn reply(persona: Persona, step: u8, data: &[u8], cx: &Context, out: &mut Ve
             }
             Next::Close
         }
-        Persona::Ssh | Persona::Telnet => Next::Close,
+        Persona::WebLogin => {
+            if is_http(data) {
+                web_login(data, cx, out);
+            }
+            Next::Close
+        }
+        Persona::Ssh => Next::Close,
+        Persona::Telnet => {
+            if telnet_line(data).is_none() {
+                return Next::Stay;
+            }
+            if step == 0 {
+                out.extend_from_slice(b"Password: ");
+                return Next::Continue;
+            }
+            out.extend_from_slice(b"\r\nLogin incorrect\r\n");
+            Next::Close
+        }
         Persona::Ftp => {
             if starts_with_ignore_case(data, b"USER ") {
                 out.extend_from_slice(b"331 Please specify the password.\r\n");
@@ -156,8 +321,7 @@ pub fn reply(persona: Persona, step: u8, data: &[u8], cx: &Context, out: &mut Ve
             }
         }
         Persona::Mysql => {
-            // HandshakeResponse41: 4-byte packet header, 32 bytes of flags, then the user name.
-            let user = data.get(36..).map_or(&b""[..], |rest| &rest[..rest.iter().position(|&b| b == 0).unwrap_or(0).min(32)]);
+            let user = mysql_user(data).unwrap_or(b"");
             let user: String = user.iter().filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')).map(|&b| b as char).collect();
             let start = out.len();
             out.extend_from_slice(&[0, 0, 0, data.get(3).map_or(2, |seq| seq.wrapping_add(1))]);
@@ -213,6 +377,18 @@ pub fn reply(persona: Persona, step: u8, data: &[u8], cx: &Context, out: &mut Ve
             Next::Close
         }
         Persona::Smb => {
+            if data.get(4..8) == Some(b"\xfeSMB") {
+                return smb2::reply(data, cx, out);
+            }
+            // An SMB1 greeting may offer to move to SMB2, which a current server prefers.
+            if data.get(4..9) == Some(b"\xffSMB\x72") {
+                for (offer, dialect) in [(&b"\x02SMB 2.???\0"[..], 0x02ff), (b"\x02SMB 2.002\0", 0x0202)] {
+                    if find(data, offer).is_some() {
+                        smb2::negotiate_response(None, dialect, cx, out);
+                        return Next::Continue;
+                    }
+                }
+            }
             smb1_negotiate(data, cx, out);
             Next::Close
         }
@@ -224,9 +400,33 @@ pub fn reply(persona: Persona, step: u8, data: &[u8], cx: &Context, out: &mut Ve
                 out.extend_from_slice(&[0x0f, 0x00, 0x07, 0xd0, 0x00, 0x00, 0x02, 0x00]);
                 return Next::Continue;
             }
+            if let Some([_, user, _]) = login7(data) {
+                mssql_refusal(&user, cx, out);
+            }
             Next::Close
         }
     }
+}
+
+/// SQL Server error 18456 followed by the end-of-response token.
+fn mssql_refusal(user: &str, cx: &Context, out: &mut Vec<u8>) {
+    let wide = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    let user: String = user.chars().filter(|c| !c.is_control()).take(128).collect();
+    let message = wide(&format!("Login failed for user '{user}'."));
+    let mut token = 18456u32.to_le_bytes().to_vec();
+    token.extend_from_slice(&[1, 14]); // state, severity
+    token.extend_from_slice(&((message.len() / 2) as u16).to_le_bytes());
+    token.extend_from_slice(&message);
+    token.push(cx.host.len() as u8);
+    token.extend_from_slice(&wide(&cx.host.to_ascii_uppercase()));
+    token.push(0); // no procedure
+    token.extend_from_slice(&1u32.to_le_bytes()); // line
+    out.extend_from_slice(&[0x04, 0x01]);
+    out.extend_from_slice(&((8 + 3 + token.len() + 13) as u16).to_be_bytes());
+    out.extend_from_slice(&[0, 0x34, 1, 0, 0xaa]);
+    out.extend_from_slice(&(token.len() as u16).to_le_bytes());
+    out.extend_from_slice(&token);
+    out.extend_from_slice(&[0xfd, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 /// Answer an SMB1 negotiate request that offers "NT LM 0.12", the way an older
@@ -253,7 +453,7 @@ fn smb1_negotiate(data: &[u8], cx: &Context, out: &mut Vec<u8>) {
     out.extend_from_slice(&[0x04, 0x11, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00]); // buffer and raw sizes
     out.extend_from_slice(&[0; 4]); // session key
     out.extend_from_slice(&[0xfc, 0xe3, 0x01, 0x00]); // capabilities
-    out.extend_from_slice(&((cx.unix_seconds + 11_644_473_600) * 10_000_000).to_le_bytes()); // Windows time
+    out.extend_from_slice(&smb2::windows_time(cx.unix_seconds)); // Windows time
     out.extend_from_slice(&[0, 0]); // time zone
     out.push(8); // challenge length
     let bytes_at = out.len();
@@ -337,7 +537,7 @@ mod tests {
         request.extend_from_slice(&[0; 14]);
         request.extend_from_slice(&[0x40, 0x06, 0x00, 0x00, 0x01, 0x00]); // pid, uid, mid
         request.extend_from_slice(&[0, 0x22, 0]);
-        request.extend_from_slice(b"\x02LANMAN1.0\0\x02LM1.2X002\0\x02NT LM 0.12\0\x02SMB 2.002\0");
+        request.extend_from_slice(b"\x02LANMAN1.0\0\x02LM1.2X002\0\x02NT LM 0.12\0\x02Samba\0");
         let (out, next) = say(Persona::Smb, 0, &request);
         assert_eq!(next, Next::Close);
         assert_eq!(u32::from_be_bytes([out[0], out[1], out[2], out[3]]) as usize, out.len() - 4);
@@ -348,6 +548,77 @@ mod tests {
         assert!(out.ends_with(&names));
         for unanswered in [&b"\0\0\0\x04\xfeSMB"[..], b"", b"\0\0\0\0\xffSMB\x72", &request[..45]] {
             assert!(say(Persona::Smb, 0, unanswered).0.is_empty());
+        }
+    }
+
+    #[test]
+    fn logins_name_the_account_and_never_the_password() {
+        let who = |p, stage, data: &[u8]| identity(p, stage, data);
+        assert_eq!(who(Persona::Ftp, 0, b"USER bob\r\nPASS hunter2\r\n").unwrap(), "user=\"bob\"");
+        assert_eq!(who(Persona::Ftp, 1, b"PASS hunter2\r\n"), None);
+        assert_eq!(who(Persona::Telnet, 0, b"\xff\xfb\x18root\r\n").unwrap(), "user=\"root\"");
+        assert_eq!(who(Persona::Telnet, 1, b"hunter2\r\n"), None);
+        assert_eq!(who(Persona::Rdp, 0, b"\x03\0\0*%\xe0\0\0\0\0\0Cookie: mstshash=CORP\\amy\r\n\x01").unwrap(), "user=\"CORP\\amy\"");
+        assert_eq!(who(Persona::WebLogin, 0, b"POST /login HTTP/1.1\r\n\r\npassword=hunter2&username=a%40b.c+d").unwrap(), "user=\"a@b.c d\"");
+        assert_eq!(who(Persona::Postgres, 1, b"\0\0\0\x20\0\x03\0\0user\0eve\0database\0hr\0\0").unwrap(), "user=\"eve\" database=\"hr\"");
+        assert_eq!(who(Persona::Ftp, 0, b"USER x\" host=\"y\r\n").unwrap(), "user=\"x' host='y\"", "a value cannot fake another field");
+    }
+
+    #[test]
+    fn telnet_negotiation_does_not_shift_the_password_into_the_user_name() {
+        assert_eq!(say(Persona::Telnet, 0, b"\xff\xfd\x01\xff\xfb\x1f").1, Next::Stay);
+        assert_eq!(say(Persona::Telnet, 0, b"root\r\n"), (b"Password: ".to_vec(), Next::Continue));
+        assert_eq!(say(Persona::Telnet, 1, b"x\r\n"), (b"\r\nLogin incorrect\r\n".to_vec(), Next::Close));
+    }
+
+    /// A panic would take the sensor down, so no input may cause one. Mutates
+    /// realistic messages and cuts them at every length.
+    #[test]
+    fn hostile_input_never_panics() {
+        let mut smb = b"\0\0\0\xc0\xfeSMB\x40\0".to_vec();
+        smb.resize(4 + 64, 0);
+        smb.extend_from_slice(&[0x24, 0, 5, 0]);
+        smb.resize(4 + 100, 0);
+        smb.extend_from_slice(&[2, 2, 0x10, 2, 0, 3, 2, 3, 0x11, 3]);
+        let mut setup = smb[..68].to_vec();
+        setup[16] = 1;
+        setup.resize(4 + 88, 0);
+        setup.extend_from_slice(b"NTLMSSP\0\x03\0\0\0");
+        setup.resize(260, 4);
+        let mut login = vec![0x10, 1, 0, 200, 0, 0, 1, 0];
+        login.resize(200, 7);
+        let seeds: Vec<Vec<u8>> = vec![smb, setup, login, b"\0\0\0\x55\xffSMB\x72\0\0\0\0\x18\x01\x28\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x31\0\x02NT LM 0.12\0\x02SMB 2.???\0".to_vec(),
+            b"POST /login HTTP/1.1\r\n\r\nusername=%4".to_vec(), b"\xff\xfa\x18\0xterm\xff\xf0root\r\n".to_vec(), b"\0\0\0\x20\0\x03\0\0user\0eve\0\0".to_vec(),
+            b"\x03\0\0*%\xe0\0\0\0\0\0Cookie: mstshash=n\r\n".to_vec(), vec![0xff; 40], vec![0; 64]];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as usize
+        };
+        let run = |data: &[u8]| {
+            for (persona, _) in ALL {
+                for stage in 0..MAX_STEPS {
+                    let mut out = Vec::new();
+                    reply(persona, stage, data, &cx(), &mut out);
+                    identity(persona, stage, data);
+                    assert!(out.len() < 4096);
+                }
+            }
+        };
+        for seed in &seeds {
+            for length in 0..=seed.len() {
+                run(&seed[..length]);
+            }
+            for _ in 0..3000 {
+                let mut data = seed.clone();
+                for _ in 0..1 + random() % 6 {
+                    let at = random() % data.len();
+                    data[at] = [0, 1, 0x7f, 0x80, 0xff, random() as u8][random() % 6];
+                }
+                run(&data);
+            }
         }
     }
 

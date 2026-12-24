@@ -17,6 +17,9 @@ RestartPreventExitStatus=78
 
 # Needs no privileges at all: an unprivileged throwaway user.
 DynamicUser=yes
+# Alerts not delivered yet, so that a restart does not lose them.
+StateDirectory=sentinelpot-alert
+StateDirectoryMode=0700
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict

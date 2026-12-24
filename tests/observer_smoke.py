@@ -41,7 +41,7 @@ def observer(directory, settings, personas=("http",)):
     ports = [free_port() for _ in personas]
     journal = directory / "events.log"
     lines = [f"listen = 127.0.0.1:{port} {persona}" for port, persona in zip(ports, personas)]
-    lines += [f"journal = {journal}"] + [f"{k} = {v}" for k, v in settings.items()]
+    lines += [f"journal = {settings.pop('journal', journal)}"] + [f"{k} = {v}" for k, v in settings.items()]
     conf = directory / "observer.conf"
     conf.write_text("\n".join(lines) + "\n")
     proc = subprocess.Popen([OBSERVER, "--config", str(conf)], stderr=subprocess.PIPE, text=True)
@@ -116,8 +116,9 @@ def test_protocols_and_journal(tmp):
 
         rows = records(journal)
         text = journal.read_text()
-        assert "c2VjcmV0" not in text and "\x1b" not in text and "root" not in text
-        assert [r[4] for r in rows] == ["http", "http", "http", "tls", "tcp", "ssh", "tcp", "silent"], rows
+        assert "c2VjcmV0" not in text and "\x1b" not in text 
+        assert [r[4] for r in rows if r[4] != "login"] == ["http", "http", "http", "tls", "tcp", "ssh", "tcp", "silent"], rows
+        rows = [r for r in rows if r[4] != "login"]
         assert all(r[1] == "127.0.0.1" and r[0].isdigit() and 0 < int(r[2]) < 65536 for r in rows)
         assert rows[0][3] == str(web) and rows[0][6] == "GET /admin?x=1 HTTP/1.1" and rows[0][7] == "smoke/1.0"
         assert rows[1][6] == "GET /a\\x09b\\x1b[2J HTTP/1.1" and rows[1][7] == "evil\\x5c\\x00"
@@ -197,9 +198,74 @@ def test_service_personas(tmp):
         text = journal.read_text()
         rows = records(journal)
         # One record per connection: nine connections, of which one (the second MySQL one) sent nothing.
+        # Those that named an account add a login record.
+        logins = [r[6] for r in rows if r[4] == "login"]
+        assert logins == ['user="admin"', 'user="root"', 'user="postgres" database="postgres"', 'user="nmap"'], logins
+        rows = [r for r in rows if r[4] != "login"]
         assert [r[4] for r in rows].count("tcp") == 8 and [r[4] for r in rows].count("silent") == 1 and len(rows) == 9, rows
         assert "USER admin" in text, "the first message is journaled"
         assert "ftp-secret-pw" not in text and "redis-secret-pw" not in text, "later messages, which carry passwords, are never journaled"
+
+
+def test_logins_name_the_account_not_the_password(tmp):
+    import shutil
+    import struct
+    names = ("telnet", "weblogin", "mssql", "smb")
+    with observer(tmp, {"rate_limit_per_minute": 0, "hostname": "fs02"}, names) as (ports, journal, _):
+        telnet, web, mssql, smb = ports
+        with socket.create_connection(("127.0.0.1", telnet), timeout=3) as s:
+            assert s.recv(64).endswith(b"login: ")
+            s.sendall(b"\xff\xfb\x18")          # option negotiation alone must not count as the user name
+            time.sleep(.2)
+            s.sendall(b"root\r\n")
+            assert s.recv(64) == b"Password: "
+            s.sendall(b"SecretPw1\r\n")
+            assert b"Login incorrect" in s.recv(64)
+        page = exchange(web, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        head, body = page.split(b"\r\n\r\n", 1)
+        assert head.startswith(b"HTTP/1.1 200") and b"fs02 administration" in body and b"Content-Length: %d" % len(body) in head
+        assert exchange(web, b"GET /favicon.ico HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404")
+        assert exchange(web, b"POST /login HTTP/1.1\r\n\r\nusername=admin%40corp&password=SecretPw1").startswith(b"HTTP/1.1 401")
+
+        texts = ["laptop7", "sa", "SecretPw1", "sqlcmd"]
+        table, blob = b"", b""
+        for text in texts:                       # host, user, password, application
+            table += struct.pack("<HH", 36 + 16 + len(blob), len(text))
+            blob += text.encode("utf-16-le")
+        body = bytes(36) + table + blob
+        with socket.create_connection(("127.0.0.1", mssql), timeout=3) as s:
+            s.sendall(bytes.fromhex("1201002f0000010000001a00060100200001020021000103002200040400260001ff0000000000000000000000000000"))
+            assert s.recv(256)[:2] == b"\x04\x01"
+            s.sendall(b"\x10\x01" + struct.pack(">H", len(body) + 8) + b"\0\0\x01\0" + body)
+            refusal = s.recv(1024)
+            assert struct.unpack(">H", refusal[2:4])[0] == len(refusal) and "Login failed for user 'sa'.".encode("utf-16-le") in refusal
+        if shutil.which("smbclient"):
+            for extra in ([], ["-m", "SMB2_02"], ["-m", "SMB3_02"]):
+                result = subprocess.run(["smbclient", "-L", "//127.0.0.1", "-p", str(smb), "-U", "CORP\\jdoe%SecretPw1", *extra], capture_output=True, text=True, timeout=15)
+                assert "NT_STATUS_LOGON_FAILURE" in result.stdout + result.stderr, result
+        else:
+            print("  (smbclient not installed: SMB login skipped)")
+        time.sleep(.2)
+        text = journal.read_text()
+        logins = [line.split("\t")[6] for line in text.splitlines() if line.split("\t")[4] == "login" and "probe" not in line]
+        assert logins[:3] == ['user="root"', 'user="admin@corp"', 'user="sa" host="laptop7" app="sqlcmd"'], logins
+        assert all(l.startswith('user="jdoe" domain="CORP"') for l in logins[3:]) and "SecretPw1" not in text
+        summary = json.loads(subprocess.run([STATUS, "--json", str(journal)], capture_output=True, text=True, check=True).stdout)
+        assert summary["kinds"]["login"] == len(logins) + 1 and summary["top_logins"]
+    with observer(tmp, {"rate_limit_per_minute": 0, "capture": "none", "journal": str(pathlib.Path(tmp) / "none.log")}, ("ftp",)) as (ports, _, _):
+        exchange(ports[0], b"USER bob\r\n")
+        time.sleep(.2)
+        assert "bob" not in (pathlib.Path(tmp) / "none.log").read_text(), "capture = none keeps no names"
+
+
+def test_heartbeats_are_sent_and_not_journaled(tmp):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as collector:
+        collector.bind(("127.0.0.1", 0))
+        collector.settimeout(4)
+        with observer(tmp, {"forward": f"127.0.0.1:{collector.getsockname()[1]}", "heartbeat_seconds": 1}) as (_, journal, _):
+            kinds = [json.loads(collector.recv(4096).split(b" - - - ", 1)[1])["kind"] for _ in range(4)]
+            assert kinds.count("heartbeat") >= 3, kinds
+            assert "heartbeat" not in journal.read_text()
 
 
 def test_prefix_capture(tmp):
@@ -213,7 +279,7 @@ def test_forwarding_sends_syslog_json(tmp):
         collector.bind(("127.0.0.1", 0))
         collector.settimeout(3)
         target = collector.getsockname()[1]
-        with observer(tmp, {"rate_limit_per_minute": 3, "forward": f"127.0.0.1:{target}"}) as (ports, journal, _):
+        with observer(tmp, {"rate_limit_per_minute": 3, "heartbeat_seconds": 0, "forward": f"127.0.0.1:{target}"}) as (ports, journal, _):
             collector.recv(4096)  # the readiness probe
             exchange(ports[0], b'GET /"quoted"\t HTTP/1.1\r\nUser-Agent: fwd/1\r\n\r\n')
             header, body = collector.recv(4096).decode().split(" - - - ", 1)
@@ -251,7 +317,7 @@ def test_signed_forwarding_verifies_in_the_collector(tmp):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as collector:
         collector.bind(("127.0.0.1", 0))
         collector.settimeout(3)
-        settings = {"rate_limit_per_minute": 0, "forward": f"127.0.0.1:{collector.getsockname()[1]}", "forward_key_file": keyfile}
+        settings = {"rate_limit_per_minute": 0, "heartbeat_seconds": 0, "forward": f"127.0.0.1:{collector.getsockname()[1]}", "forward_key_file": keyfile}
         with observer(tmp, settings) as (ports, _, _):
             collector.recv(4096)  # the readiness probe
             exchange(ports[0], b'GET /"] tricky HTTP/1.1\r\nUser-Agent: sig"] /1\r\n\r\n')

@@ -22,7 +22,8 @@ OPTIONS:
 
 CONFIG FILE (one `key = value` per line, `#` starts a comment):
     listen = ADDR [PERSONA]               repeatable; persona defaults to http. Personas:
-                                          http ssh telnet raw ftp mysql postgres redis rdp smb mssql
+                                          http weblogin ssh telnet raw ftp mysql postgres redis
+                                          rdp smb mssql
     hostname = NAME                       name the sensor presents (default: the machine's)
     journal = PATH
     journal_max_bytes = 8M                rotated once; disk use is at most twice this
@@ -32,6 +33,8 @@ CONFIG FILE (one `key = value` per line, `#` starts a comment):
     rate_limit_per_minute = 120           journal records per source address; 0 = unlimited
     forward = IP:PORT                     also send each record there as syslog over UDP
     forward_key_file = PATH               sign forwarded records with the secret in this file
+    heartbeat_seconds = 60                tell the receiver of forwarded records that this
+                                          sensor is alive; 0 disables
     run_as = UID:GID                      identity to drop to when started as root
 ";
 
@@ -73,6 +76,7 @@ pub struct Config {
     pub hostname: Option<String>,
     pub forward: Option<SocketAddr>,
     pub forward_key_file: Option<PathBuf>,
+    pub heartbeat: Duration,
     pub run_as: Option<(u32, u32)>,
 }
 
@@ -89,6 +93,7 @@ impl Default for Config {
             hostname: None,
             forward: None,
             forward_key_file: None,
+            heartbeat: Duration::from_secs(60),
             run_as: None,
         }
     }
@@ -141,6 +146,7 @@ impl Config {
             "journal_max_bytes" => self.journal_max_bytes = number(value, 4096, 1 << 40)?,
             "max_sessions" => self.max_sessions = number(value, 16, 1 << 20)? as usize,
             "timeout_seconds" => self.timeout = Duration::from_secs(number(value, 1, 3600)?),
+            "heartbeat_seconds" => self.heartbeat = Duration::from_secs(number(value, 0, 3600)?),
             "rate_limit_per_minute" => self.rate_limit_per_minute = number(value, 0, u32::MAX as u64)? as u32,
             "hostname" => {
                 let valid = (1..=15).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !value.starts_with('-');
@@ -204,7 +210,7 @@ impl Config {
             out += &format!("hostname = {name}\n");
         }
         if let Some(target) = self.forward {
-            out += &format!("forward = {target}\n");
+            out += &format!("forward = {target}\nheartbeat_seconds = {}\n", self.heartbeat.as_secs());
         }
         if let Some(path) = &self.forward_key_file {
             out += &format!("forward_key_file = {}\n", path.display());

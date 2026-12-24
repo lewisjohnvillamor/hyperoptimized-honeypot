@@ -99,6 +99,62 @@ def test_first_hit_alerts_and_repeats_are_summarised(tmp):
     hook.close()
 
 
+def test_login_attempts_alert_inside_the_quiet_period(tmp):
+    hook = Webhook()
+    a = alerter(tmp, hook)
+    a.observe(record(kind="tcp"), "s", 1000)
+    who = 'user="jdoe" domain="CORP"'
+    for _ in range(3):
+        a.observe(record(kind="login", detail=who), "s", 1001)
+    assert len(hook.received) == 2 and "HONEYPOT LOGIN" in hook.received[1]["text"] and who in hook.received[1]["text"]
+    for i in range(20):
+        a.observe(record(kind="login", detail=f'user="u{i}"'), "s", 1002)
+    assert len(hook.received) == 1 + alert.MAX_LOGINS, "password spraying cannot flood the channel"
+    hook.close()
+
+
+def test_silent_sensor_raises_an_alert(tmp):
+    hook = Webhook()
+    a = alert.Alerter(alert.Config.load(str(write_conf(tmp, webhook=hook.url, sensor=["10.0.0.1", "10.0.0.2"], max_alerts_per_hour=1))), now=1000)
+    a.alive("10.0.0.1", 1200)
+    a.housekeeping(1299)
+    assert hook.received == []
+    a.housekeeping(1300)
+    a.housekeeping(1400)
+    assert [m["sentinelpot"]["event"] for m in hook.received] == ["sensor_down"] and "10.0.0.2" in hook.received[0]["text"], "a sensor never heard from counts"
+    a.housekeeping(1500)
+    assert len(hook.received) == 2, "not subject to the hourly cap"
+    a.alive("10.0.0.2", 1510)
+    assert hook.received[2]["sentinelpot"] == {"event": "sensor_up", "sensor": "10.0.0.2"}
+    hook.close()
+
+
+def test_outbox_retries_and_survives_a_restart(tmp):
+    path = os.path.join(tmp, "queue.json")
+    calls, healthy = [], threading.Event()
+
+    def send(route, document):
+        calls.append((route, document["n"]))
+        return route == "command" or healthy.is_set()
+    box = alert.Outbox(send, path, first_delay=.05, max_delay=.1)
+    started = time.monotonic()
+    box.put({"n": 1}, ["webhook", "command"])
+    box.put({"n": 2}, ["webhook"])
+    assert time.monotonic() - started < .5, "queueing must not wait for delivery"
+    time.sleep(.4)
+    box.stop()
+    assert calls.count(("command", 1)) == 1 and calls.count(("webhook", 1)) >= 2, "only the failed route is retried"
+    assert [i["document"]["n"] for i in json.loads(pathlib.Path(path).read_text())] == [1, 2]
+    calls.clear()
+    healthy.set()
+    box = alert.Outbox(send, path, first_delay=.05)
+    time.sleep(.3)
+    box.stop()
+    assert calls == [("webhook", 1), ("webhook", 2)] and json.loads(pathlib.Path(path).read_text()) == []
+    pathlib.Path(path).write_text("not json")
+    alert.Outbox(send, path).stop()
+
+
 def test_ignore_list_and_kinds(tmp):
     hook = Webhook()
     a = alerter(tmp, hook, ignore=["10.20.30.0/24", "fd00::/8"], alert_kinds="http ssh")

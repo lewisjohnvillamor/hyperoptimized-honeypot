@@ -106,7 +106,7 @@ HONEYPOT HIT on office-lan
 Nothing legitimate connects to this address. Find out what that machine is doing.
 ```
 
-Do this before relying on it, and repeat it now and then: a tripwire that has silently stopped working is worse than none.
+Do this before relying on it. After that, the alert tool tells you if a sensor goes silent.
 
 ## 5. Tune out the known noise
 
@@ -128,6 +128,9 @@ After that, every alert deserves a person's attention.
 | A source touches the sensor for the first time | One alert, at once. |
 | The same source keeps going | Nothing for `quiet_minutes` (default 30), then one follow-up with how many more connections and which ports. |
 | Many sources at once, such as a worm | Up to `max_alerts_per_hour` (default 20) alerts, then one notice saying how many were held back. The sensor journal has the rest. |
+| Someone tries to log in | A `HONEYPOT LOGIN` alert naming the account, even within the quiet period; up to five accounts per source, the rest are counted. |
+| A sensor sends nothing for 5 minutes, not even its heartbeat | `SENSOR DOWN`, and `SENSOR BACK` when it returns. Never held back by the hourly limit. |
+| The webhook or command fails | The alert is kept on disk and retried, at growing intervals, for a day. |
 | A record that is unsigned, forged, altered, stale or repeated | Ignored and counted in the service log. |
 
 Alerts go to a `webhook`, a `command`, or both:
@@ -146,14 +149,15 @@ Text that came from the connecting machine is cleaned before it goes into the ch
 
 1. **Identify the source machine** from its address: owner, purpose, who is logged in.
 2. **Decide whether it is expected.** A new scanner, a misconfigured backup job or a curious engineer does happen. If so, fix the cause or add it to `ignore`.
-3. **If it is not expected, treat the source as compromised.** Isolate it from the network before investigating, preserve what is on it, and follow your incident process.
-4. **Look at what it tried.** `sudo observer-status /var/lib/sentinelpot/events.log` on the sensor, or `grep` the journal for the address, shows every port and the first bytes it sent.
+3. **If an account is named, reset it.** The client claimed that name; if the account exists, assume its password is stolen.
+4. **If it is not expected, treat the source as compromised.** Isolate it from the network before investigating, preserve what is on it, and follow your incident process.
+5. **Look at what it tried.** `sudo observer-status /var/lib/sentinelpot/events.log` on the sensor, or `grep` the journal for the address, shows every port and the first bytes it sent.
 
 ## Limits
 
 - **It sees only what reaches it.** An intruder who goes straight to a known target never touches the sensor. Tripwires complement, and do not replace, logging and endpoint protection.
 - **It detects, it does not block.** Internal sources are private addresses, which [`sentinelpot-blocklist`](BLOCKLIST.md) deliberately never blocks; isolating an internal machine is a decision for a person.
 - **Low interaction.** It records the first thing a client sends and closes. It will not capture what an intruder would do after logging in.
-- **Alert delivery is best effort.** A webhook that is down when an alert fires loses that alert; the record is still in the sensor's journal. Records travel over UDP and are not encrypted, only signed.
+- **Records travel over UDP**, signed but not encrypted, and one lost on the way is not resent; it is still in the sensor's journal. A lasting break in the path shows up as `SENSOR DOWN`. Nothing watches the alert host itself, so include it in your ordinary monitoring.
 - **A careful intruder can recognise it.** The personas pass a service scan and a login attempt, not sustained use: versions are fixed, every login is refused, and the machine's network fingerprint is Linux even when it presents Windows services. Most internal scanning is automated or hurried and does not check.
-- **Not yet exercised on a live network.** The chain from connection to webhook is tested end to end on one machine; the systemd units have been verified statically only.
+- **Not yet exercised on a production network.** The whole chain runs under systemd on a fresh machine in CI, on loopback.

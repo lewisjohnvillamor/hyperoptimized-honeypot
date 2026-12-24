@@ -11,7 +11,7 @@
 //! an empty field is written as `-`.
 
 /// Record kinds the observer writes.
-pub const KINDS: [&str; 6] = ["http", "tls", "ssh", "tcp", "silent", "ratelimited"];
+pub const KINDS: [&str; 7] = ["http", "tls", "ssh", "tcp", "silent", "login", "ratelimited"];
 
 /// Append `bytes` (at most `max` of them) to `out` as printable ASCII.
 /// Everything outside `0x20..=0x7e`, and the backslash itself, becomes `\xNN`.

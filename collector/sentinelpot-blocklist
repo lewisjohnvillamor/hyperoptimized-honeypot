@@ -34,7 +34,7 @@ import tempfile
 import time
 
 COMMENT = "sentinelpot"
-KINDS = ("http", "tls", "ssh", "tcp", "silent", "ratelimited")
+KINDS = ("http", "tls", "ssh", "tcp", "silent", "login", "ratelimited")
 MAX_TRACKED = 50_000  # sources remembered while below the threshold
 MAX_CLOCK_SKEW = 120  # seconds a signed record's time may differ from this machine's clock
 NEW_BLOCKS_PER_MINUTE = 30  # bounds firewall churn, and the damage a burst of bad input can do

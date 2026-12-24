@@ -5,7 +5,7 @@ import collections
 import html
 from pathlib import Path
 
-KINDS = ("http", "tls", "ssh", "tcp", "silent", "ratelimited")
+KINDS = ("http", "tls", "ssh", "tcp", "silent", "login", "ratelimited")
 
 def summarize(path):
     kinds, sources, requests = collections.Counter(), collections.Counter(), collections.Counter()

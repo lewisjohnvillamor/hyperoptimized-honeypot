@@ -4,6 +4,7 @@ if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 if [ "$1" = purge ]; then
+    rm -rf /var/lib/sentinelpot-alert /var/lib/private/sentinelpot-alert
     if [ ! -e /usr/bin/observer ]; then
         rm -f /etc/sentinelpot/forward.key
     fi
