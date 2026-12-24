@@ -251,8 +251,7 @@ class Blocklist:
         # Dry-run decisions are kept apart, so going live starts from what ufw really holds.
         self.path = config.state + (".dry-run" if config.dry_run else "")
         self.version = None                       # identifies the state file as last read or written
-        with self.locked():
-            pass
+        self._load()                              # the file is replaced whole, so reading needs no lock
 
     # -- state -----------------------------------------------------------
     @contextlib.contextmanager
