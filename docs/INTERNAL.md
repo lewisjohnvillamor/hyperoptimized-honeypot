@@ -121,6 +121,51 @@ Ignore narrowly, by exact address where you can. An attacker who compromises an 
 
 After that, every alert deserves a person's attention.
 
+## 6. Plant decoys
+
+A sensor waits to be found. Decoys lead an intruder to it, and tell you where they have been: each is a file worth stealing that points at your sensor. `sentinelpot-decoy`, installed with the alert tool, makes them:
+
+```sh
+sentinelpot-decoy env  --sensor 10.0.9.9 --label web01-home    --account svc_report -o .env.bak
+sentinelpot-decoy note --sensor 10.0.9.9 --label ops-share     --account svc_backup -o passwords.txt
+sentinelpot-decoy rdp  --sensor 10.0.9.9 --label it-desktop    --account adm_fs02   -o fs02.rdp
+sentinelpot-decoy html --sensor 10.0.9.9 --label finance-share --title "Payroll portal" -o "Payroll portal.html"
+```
+
+| Kind | What it is | The sensor needs |
+|---|---|---|
+| `env` | Application settings with database credentials | `postgres` on 5432 |
+| `note` | A text file with a file-share login and a web link | `smb` on 445, `weblogin` on 80 |
+| `rdp` | A Remote Desktop shortcut | `rdp` on 3389 |
+| `html` | A shortcut that takes the browser to a sign-in page | `weblogin` on 80 |
+
+Each command writes the file and prints one or two `decoy = ...` lines. Add them to `/etc/sentinelpot/alert.conf`, restart the alert tool, and leave the file where its label says. When it is used:
+
+```text
+DECOY USED: web01-home (office-lan)
+10.0.4.17 used it against sensor 10.0.9.9, port 5432, at 2026-12-24 16:51:30Z
+user="svc_report" database="reporting" app="psql"
+Someone found and used this bait. Investigate that machine, and the place the decoy was left.
+```
+
+This is as certain as an alarm gets, so it ignores the quiet period, the hourly limit and the `ignore` list.
+
+- **Use account names that do not exist** and never will. A decoy account that is real would be a way in.
+- **Give each place its own label and account**, so the alert says which machine was searched.
+- **Use every decoy once yourself**, from another machine, before relying on it.
+- **Keep `capture` at `summary`** on the sensor. With `none`, no account name or web address is recorded and decoys cannot be recognised.
+- **Tell whoever administers those machines**, so that a colleague does not open one out of curiosity.
+
+## 7. Watch it on a page (optional)
+
+Set `console = 127.0.0.1:8090` in `alert.conf` for a read-only page with the state of each sensor and the last 100 alerts. It has no login, so the tool refuses any address other than loopback; view it through SSH:
+
+```sh
+ssh -L 8090:127.0.0.1:8090 ALERT_HOST        # then open http://127.0.0.1:8090/
+```
+
+Anyone with an account on the alert host can read the page.
+
 ## How alerts behave
 
 | Situation | What you get |
@@ -128,6 +173,7 @@ After that, every alert deserves a person's attention.
 | A source touches the sensor for the first time | One alert, at once. |
 | The same source keeps going | Nothing for `quiet_minutes` (default 30), then one follow-up with how many more connections and which ports. |
 | Many sources at once, such as a worm | Up to `max_alerts_per_hour` (default 20) alerts, then one notice saying how many were held back. The sensor journal has the rest. |
+| A planted decoy is used | `DECOY USED` with its label, whatever the limits say; repeats from the same machine are held back for the quiet period. |
 | Someone tries to log in | A `HONEYPOT LOGIN` alert naming the account, even within the quiet period; up to five accounts per source, the rest are counted. |
 | A sensor sends nothing for 5 minutes, not even its heartbeat | `SENSOR DOWN`, and `SENSOR BACK` when it returns. Never held back by the hourly limit. |
 | The webhook or command fails | The alert is kept on disk and retried, at growing intervals, for a day. |

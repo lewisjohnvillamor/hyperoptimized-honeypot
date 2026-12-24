@@ -100,6 +100,8 @@ webhook = http://127.0.0.1:18080/hook
 listen = 127.0.0.1:5515
 sensor = 127.0.0.1
 key_file = /etc/sentinelpot/forward.key
+decoy = ci-bait account ci-planted
+console = 127.0.0.1:8090
 CONF
     systemctl start sentinelpot-alert observer
     sleep 2
@@ -138,12 +140,14 @@ assert any(r["value"] == "GET /ci-check HTTP/1.1" for r in s["top_requests"]), s
     kill $hook; wait $hook 2>/dev/null || true
     python3 -c '
 import socket
-s = socket.create_connection(("127.0.0.1", 21), 3); s.recv(64); s.sendall(b"USER ci-stolen\r\n"); s.recv(64)'
+s = socket.create_connection(("127.0.0.1", 21), 3); s.recv(64); s.sendall(b"USER ci-stolen\r\n"); s.recv(64)
+t = socket.create_connection(("127.0.0.1", 21), 3); t.recv(64); t.sendall(b"USER ci-planted\r\n"); t.recv(64)'
     sleep 2
     systemctl restart sentinelpot-alert
     start_hook
     for _ in $(seq 40); do grep -q ci-stolen "$received" && break; sleep .5; done
     grep -q "HONEYPOT LOGIN" "$received" || fail "the alert was lost"
+    curl -fsS http://127.0.0.1:8090/ | grep -q "DECOY USED: ci-bait" || fail "the console does not show the decoy alert after a restart"
 
     step "live: blocklist service starts in dry-run"
     cat > /etc/sentinelpot/blocklist.conf <<'CONF'

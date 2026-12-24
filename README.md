@@ -63,7 +63,7 @@ sudo apt install ./sentinelpot_*_amd64.deb          # arm64 for ARM servers
 | Package | Install it on | Contains |
 |---|---|---|
 | `sentinelpot` | the sensor | `observer`, `observer-status`, the systemd unit, `/etc/sentinelpot/observer.conf` |
-| `sentinelpot-alert` | the machine that should raise alerts | `sentinelpot-alert` and its unit; needs `python3` |
+| `sentinelpot-alert` | the machine that should raise alerts | `sentinelpot-alert`, `sentinelpot-decoy` and the unit; needs `python3` |
 | `sentinelpot-blocklist` | servers to protect with `ufw` | `sentinelpot-blocklist` and its unit; needs `python3` and `ufw` |
 
 Installing never starts a service or exposes a port. Your edits to files in `/etc/sentinelpot` are kept across upgrades, an upgrade restarts a service that is enabled and running, and `sudo apt purge sentinelpot` removes everything including the journal. If you used `install.sh` before, run `sudo ./install.sh --uninstall` first: its copies in `/usr/local` and `/etc/systemd/system` would take precedence over the package's.
@@ -276,7 +276,7 @@ For a public sensor, in rough order of value:
    - Cap the size of the blocklist and expire entries automatically.
 4. **Report or share**, if you want to contribute: abuse contacts and community blocklists accept this kind of data. Check their submission rules first.
 
-This repository includes both collector-side pieces. For internal sensors, [`collector/sentinelpot-alert`](docs/INTERNAL.md) posts to a webhook or runs your own command when a sensor is touched, with grouping and an hourly cap. For servers protected by `ufw`: [`collector/sentinelpot-blocklist`](docs/BLOCKLIST.md) turns honeypot records into temporary `ufw deny` rules, with an allowlist, a cap, automatic expiry and a dry-run mode that is on by default.
+This repository includes both collector-side pieces. For internal sensors, [`collector/sentinelpot-alert`](docs/INTERNAL.md) posts to a webhook or runs your own command when a sensor is touched, with grouping and an hourly cap, reports sensors that fall silent, recognises planted decoy files and credentials (`sentinelpot-decoy` makes them), and has an optional read-only console. For servers protected by `ufw`: [`collector/sentinelpot-blocklist`](docs/BLOCKLIST.md) turns honeypot records into temporary `ufw deny` rules, with an allowlist, a cap, automatic expiry and a dry-run mode that is on by default.
 
 What not to do:
 
@@ -383,7 +383,7 @@ The integration tests cover each persona, journal escaping, capture levels, an i
 
 Build the Debian packages locally with `scripts/package-deb.sh` (add `aarch64-unknown-linux-musl` for ARM); they land in `dist/`. `sudo tests/deb_test.sh` installs, exercises and purges them, and on a machine with systemd running also starts the services and checks their sandboxing. Run it only on a disposable machine.
 
-Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.4.0 && git push origin v0.4.0`). The release workflow tests, builds the archives and Debian packages for both architectures, installs and runs the packages under systemd, and attaches everything with checksums.
+Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.5.0 && git push origin v0.5.0`). The release workflow tests, builds the archives and Debian packages for both architectures, installs and runs the packages under systemd, and attaches everything with checksums.
 
 `cargo build --release --features uring` also builds `sentinelpot-uring`, an experimental io_uring sensor that only counts connections. It is not installed and is the only code that uses the optional `io-uring` crate.
 

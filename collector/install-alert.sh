@@ -17,7 +17,7 @@ have_systemd() { [ -z "$DESTDIR" ] && [ -d /run/systemd/system ]; }
 case "${1:-install}" in
 --uninstall)
     if have_systemd; then systemctl disable --now sentinelpot-alert.service 2>/dev/null || true; fi
-    rm -f "$BIN" "$UNIT"
+    rm -f "$BIN" "$(dirname "$BIN")/sentinelpot-decoy" "$UNIT"
     if have_systemd; then systemctl daemon-reload; fi
     echo "Removed. Kept $ETC/alert.conf."
     exit 0 ;;
@@ -28,6 +28,7 @@ esac
 command -v python3 >/dev/null || { echo "python3 not found" >&2; exit 1; }
 install -d -m 0755 "$(dirname "$BIN")" "$ETC" "$(dirname "$UNIT")"
 install -m 0755 sentinelpot-alert "$BIN"
+install -m 0755 sentinelpot-decoy "$(dirname "$BIN")/sentinelpot-decoy"
 install -m 0644 sentinelpot-alert.service "$UNIT"
 if [ -e "$ETC/alert.conf" ]; then echo "Keeping existing $ETC/alert.conf"; else install -m 0600 alert.conf "$ETC/alert.conf"; fi
 # The unit always loads this file; it stays empty until you paste a sensor's secret into it.

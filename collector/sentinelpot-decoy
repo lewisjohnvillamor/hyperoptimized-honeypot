@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""sentinelpot-decoy - make bait files that give away whoever uses them.
+
+Each file points at one of your sensors. Leave it where only an intruder would
+look; when it is opened or its account is tried, sentinelpot-alert says which
+decoy was used and from which machine. Standard library only.
+
+    sentinelpot-decoy html --sensor 10.0.9.9 --label finance-share -o "Payroll portal.html"
+    sentinelpot-decoy env  --sensor 10.0.9.9 --label web01-home --account svc_report -o .env.bak
+    sentinelpot-decoy rdp  --sensor 10.0.9.9 --label it-desktop --account adm_fs02 -o fs02.rdp
+    sentinelpot-decoy note --sensor 10.0.9.9 --label ops-wiki --account svc_backup -o passwords.txt
+
+It writes the file and prints the `decoy = ...` line to add to alert.conf.
+
+    html   a shortcut that takes the browser to the sensor's sign-in page (needs
+           `weblogin`); typing a password there is recorded as a login, without it
+    env    settings with database credentials (sensor needs `postgres` on 5432)
+    rdp    a Remote Desktop shortcut (sensor needs `rdp` on 3389)
+    note   a text file with a file-share login and a web link (needs `smb` and `weblogin`)
+
+The account must not exist: the alarm depends on nobody else ever using it.
+"""
+import argparse
+import ipaddress
+import re
+import secrets
+import sys
+from html import escape
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("kind", choices=("html", "env", "rdp", "note"))
+    parser.add_argument("--sensor", required=True, help="address of the sensor, as an intruder would reach it")
+    parser.add_argument("--label", required=True, help="where you will leave the file; shown in the alert")
+    parser.add_argument("--account", help="made-up account name (env, rdp, note)")
+    parser.add_argument("--port", type=int, default=80, help="the sensor's web port (html, note)")
+    parser.add_argument("--title", default="Sign in", help="title of an html shortcut")
+    parser.add_argument("-o", "--output", required=True, help="file to create; never overwritten")
+    a = parser.parse_args()
+    try:
+        host = ipaddress.ip_address(a.sensor)
+        host = f"[{host}]" if host.version == 6 else str(host)
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", a.sensor):
+            parser.error("--sensor must be an address or a host name")
+        host = a.sensor
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", a.label):
+        parser.error("--label may use letters, digits, dot, dash and underscore")
+    if a.kind != "html" and not a.account:
+        parser.error(f"--account is needed for {a.kind}")
+    if a.account and not re.fullmatch(r"[A-Za-z0-9_.-]{3,20}", a.account):
+        parser.error("--account must be 3 to 20 letters, digits, dots, dashes or underscores")
+    if a.kind == "rdp" and len(a.account) > 9:
+        parser.error("--account may have at most 9 characters for rdp: Windows sends the sensor no more than that")
+    if not 1 <= a.port <= 65535:
+        parser.error("--port is out of range")
+
+    token = secrets.token_hex(10)
+    url = f"http://{host}{'' if a.port == 80 else f':{a.port}'}/"
+    password = secrets.token_urlsafe(12)
+    try:
+        text = {
+            "html": f'<!doctype html><html><head><meta charset="utf-8"><title>{escape(a.title)}</title><meta http-equiv="refresh" content="0; url={url}login?ref={token}"></head><body><p>Opening <a href="{url}login?ref={token}">{escape(a.title)}</a>...</p></body></html>\n',
+            "env": f"APP_ENV=production\nDB_CONNECTION=pgsql\nDB_HOST={a.sensor}\nDB_PORT=5432\nDB_DATABASE=reporting\nDB_USERNAME={a.account}\nDB_PASSWORD={password}\nDATABASE_URL=postgresql://{a.account}:{password}@{host}:5432/reporting\n",
+            "rdp": f"full address:s:{a.sensor}\r\nusername:s:{a.account}\r\nprompt for credentials:i:0\r\nauthentication level:i:0\r\nscreen mode id:i:2\r\n",
+            "note": f"file server\n  \\\\{a.sensor}\\backup\n  user {a.account}\n  pass {password}\n\nadmin page (same login)\n  {url}login?ref={token}\n",
+        }[a.kind]
+        with open(a.output, "x", encoding="utf-8", newline="") as out:
+            out.write(text)
+    except OSError as e:
+        print(f"sentinelpot-decoy: {a.output}: {e.strerror}", file=sys.stderr)
+        return 1
+    print(f"Created {a.output}. Add to /etc/sentinelpot/alert.conf and restart sentinelpot-alert:\n", file=sys.stderr)
+    if a.kind != "html":
+        print(f"decoy = {a.label} account {a.account}")
+    if a.kind in ("html", "note"):
+        print(f"decoy = {a.label} url {token}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

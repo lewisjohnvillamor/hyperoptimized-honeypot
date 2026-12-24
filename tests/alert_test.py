@@ -61,6 +61,12 @@ def free_udp_port():
         return s.getsockname()[1]
 
 
+def free_tcp_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def write_conf(tmp, **settings):
     lines = []
     for key, value in settings.items():
@@ -110,6 +116,73 @@ def test_login_attempts_alert_inside_the_quiet_period(tmp):
     for i in range(20):
         a.observe(record(kind="login", detail=f'user="u{i}"'), "s", 1002)
     assert len(hook.received) == 1 + alert.MAX_LOGINS, "password spraying cannot flood the channel"
+    hook.close()
+
+
+def test_decoys_alert_past_every_limit(tmp):
+    hook = Webhook()
+    a = alerter(tmp, hook, decoy=["web01 account svc_report", "finance url 0123456789abcdef0123"], ignore="10.0.0.0/8", max_alerts_per_hour=1, alert_kinds="ssh")
+    names = ['user="svc_report"', 'user="CORP\\x5cSVC_Report" host="X"', 'user="svc_report@corp.local"']
+    for i, detail in enumerate(names):
+        a.observe(record(src=f"10.0.0.{i + 1}", kind="login", detail=detail), "s", 1000)
+    a.observe(record(kind="http", detail="GET /login?ref=0123456789ABCDEF0123 HTTP/1.1", agent="Mozilla"), "s", 1000)
+    assert [m["sentinelpot"]["decoy"] for m in hook.received] == ["web01"] * 3 + ["finance"]
+    assert "DECOY USED: finance" in hook.received[3]["text"]
+    a.observe(record(src="10.0.0.1", kind="login", detail=names[0]), "s", 1500)
+    assert len(hook.received) == 4, "repeats from one machine are held back for the quiet period"
+    a.observe(record(src="10.0.0.1", kind="login", detail=names[0]), "s", 1000 + 30 * 60)
+    assert len(hook.received) == 5
+    for detail in ('user="svc_report2"', 'user="x" host="svc_report"', "svc_report"):
+        a.observe(record(src="10.0.0.9", kind="login", detail=detail), "s", 9000)
+    assert len(hook.received) == 5, "only the exact account name counts"
+    hook.close()
+
+
+def test_decoy_files_match_the_lines_printed_for_them(tmp):
+    tool = str(ROOT / "collector/sentinelpot-decoy")
+    lines = []
+    for kind in ("html", "env", "rdp", "note"):
+        out = pathlib.Path(tmp) / f"bait.{kind}"
+        command = [sys.executable, tool, kind, "--sensor", "10.0.9.9", "--label", f"at-{kind}", "--account", f"svc_{kind}", "-o", str(out)]
+        made = subprocess.run(command, capture_output=True, text=True)
+        assert made.returncode == 0, made.stderr
+        text = out.read_text()
+        assert "10.0.9.9" in text and all(line.split()[-1] in text for line in made.stdout.splitlines()), made.stdout
+        lines += made.stdout.splitlines()
+        assert subprocess.run(command, capture_output=True).returncode == 1 and out.read_text() == text, "never overwrites"
+    config = alert.Config.load(str(write_conf(tmp, webhook="https://x/y", decoy=[l.split(" = ")[1] for l in lines])))
+    assert len(lines) == 5 and len(config.decoys) == 5
+    assert subprocess.run([sys.executable, tool, "env", "--sensor", "a\nb", "--label", "x", "--account", "abc", "-o", os.path.join(tmp, "n")], capture_output=True).returncode == 2
+
+
+def test_console_is_escaped_and_local_only(tmp):
+    import urllib.error
+    import urllib.request
+    hook = Webhook()
+    a = alerter(tmp, hook, sensor="10.0.0.1", console=f"127.0.0.1:{free_tcp_port()}")
+    a.history_path = os.path.join(tmp, "history.json")
+    a.observe(record(kind="http", detail="GET /<script>alert(1)</script>&lt;b> HTTP/1.1", agent="<img src=x>"), "s", int(time.time()))
+    server = alert.start_console(a)
+    url = "http://%s:%d/" % a.config.console
+    page = urllib.request.urlopen(url, timeout=5)
+    text = page.read().decode()
+    assert "<script" not in text and "<img" not in text and "&lt;script&gt;alert(1)" in text and "Needs attention" in text
+    assert "default-src 'none'" in page.headers["Content-Security-Policy"]
+    for request in (urllib.request.Request(url, headers={"Host": "evil.example"}), url + "x"):
+        try:
+            urllib.request.urlopen(request, timeout=5)
+            raise AssertionError("must be refused")
+        except urllib.error.HTTPError as e:
+            assert e.code == 404
+    server.shutdown()
+    server.server_close()
+    assert len(json.loads(pathlib.Path(a.history_path).read_text())) == 1
+    for bad in ("0.0.0.0:80", "10.0.0.5:8090"):
+        try:
+            alert.Config.load(str(write_conf(tmp, webhook="https://x/y", console=bad)))
+            raise AssertionError("a console reachable from the network must be refused")
+        except alert.ConfigError as e:
+            assert "loopback" in str(e)
     hook.close()
 
 

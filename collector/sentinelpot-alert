@@ -16,15 +16,20 @@ ones from the same source are counted and reported together when the quiet
 period ends, and an hourly cap stops a scan from flooding the channel. A login
 attempt with an account not seen from that source alerts even in the quiet
 period. Undelivered alerts are kept, across restarts, and retried for a day.
-A sensor that falls silent raises an alert of its own.
+A sensor that falls silent raises an alert of its own, and so does any use of
+a planted decoy (see sentinelpot-decoy). An optional read-only console on
+loopback shows sensors and recent alerts.
 """
 import argparse
 import collections
 import hashlib
 import hmac
+import html
+import http.server
 import ipaddress
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -41,6 +46,7 @@ MAX_CLOCK_SKEW = 120
 MAX_SOURCES = 10_000
 MAX_LOGINS = 5            # login alerts per source and quiet period; the rest are counted
 MAX_QUEUE = 500           # undelivered alerts kept
+MAX_HISTORY = 500         # alerts shown in the console
 KEEP_TRYING = 24 * 3600   # seconds before an undeliverable alert is given up
 SIGNED = b' sentinelpot - - [sentinelpot@32473 mac="'
 UNSIGNED = b" sentinelpot - - - "
@@ -64,6 +70,8 @@ class Config:
         self.quiet = 30 * 60
         self.hourly = 20
         self.sensor_timeout = 5 * 60
+        self.decoys = {}           # ("account" or "url", value) -> label
+        self.console = None
 
     @staticmethod
     def _number(value, low, high):
@@ -112,6 +120,23 @@ class Config:
             self.kinds = kinds
         elif key == "quiet_minutes":
             self.quiet = 60 * self._number(value, 1, 24 * 60)
+        elif key == "decoy":
+            fields = value.split()
+            if len(fields) != 3 or fields[1] not in ("account", "url"):
+                raise ConfigError("expected LABEL account NAME, or LABEL url TOKEN")
+            label, what, secret = fields
+            if len(secret) < (3 if what == "account" else 12):
+                raise ConfigError("too short to be unmistakable")
+            self.decoys[what, secret.casefold()] = label
+        elif key == "console":
+            host, _, port = value.rpartition(":")
+            try:
+                address = ipaddress.ip_address(host.strip("[]"))
+            except ValueError:
+                raise ConfigError(f"`{value}` is not IP:PORT")
+            if not address.is_loopback:
+                raise ConfigError("only a loopback address is allowed, because the console has no login; reach it through an SSH tunnel")
+            self.console = (str(address), self._number(port, 1, 65535))
         elif key == "sensor_timeout_minutes":
             self.sensor_timeout = 60 * self._number(value, 0, 24 * 60)
         elif key == "max_alerts_per_hour":
@@ -178,6 +203,9 @@ class Config:
             out.append(f"command = {self.command}")
         out += [f"ignore = {n}" for n in self.ignore]
         out += [f"alert_kinds = {' '.join(k for k in KINDS if k in self.kinds)}", f"quiet_minutes = {self.quiet // 60}", f"max_alerts_per_hour = {self.hourly}", f"sensor_timeout_minutes = {self.sensor_timeout // 60}"]
+        out += [f"decoy = {label} {what} {secret}" for (what, secret), label in self.decoys.items()]
+        if self.console:
+            out.append(f"console = {'[' + self.console[0] + ']' if ':' in self.console[0] else self.console[0]}:{self.console[1]}")
         return "\n".join(out)
 
     def warnings(self):
@@ -236,6 +264,20 @@ def stamp(seconds):
     return time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(seconds))
 
 
+def save_json(path, value):
+    """Replace a file in one step, so a crash leaves the old or the new one. Reports failure, never raises it."""
+    temporary = None
+    try:
+        fd, temporary = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".save-")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f)
+        os.replace(temporary, path)
+    except OSError as e:
+        log(f"cannot save {path}: {e}")
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 class Outbox:
     """Delivers alerts from a thread of its own, so a slow or dead webhook never
     delays reading records, and retries what fails. The queue is written to
@@ -261,18 +303,8 @@ class Outbox:
         self.thread.start()
 
     def _save(self):
-        if not self.path:
-            return
-        temporary = None
-        try:
-            fd, temporary = tempfile.mkstemp(dir=os.path.dirname(self.path) or ".", prefix=".queue-")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self.items, f)
-            os.replace(temporary, self.path)
-        except OSError as e:
-            log(f"cannot save the alert queue: {e}")
-            if temporary and os.path.exists(temporary):
-                os.unlink(temporary)
+        if self.path:
+            save_json(self.path, self.items)
 
     def put(self, document, routes):
         with self.changed:
@@ -326,6 +358,11 @@ class Alerter:
         started = int(time.time()) if now is None else now
         self.heard = {str(s): started for s in config.sensors}
         self.down = set()
+        self.versions = {}         # sensor -> version from its last heartbeat
+        self.decoyed = {}          # (label, source) -> time of the last alert
+        self.lock = threading.Lock()   # guards what the console thread reads
+        self.history = collections.deque(maxlen=MAX_HISTORY)
+        self.history_path = None
         self.sources = collections.OrderedDict()   # src -> {"alerted": t, "more": n, "ports": set, "last": record}
         self.sent = collections.deque()            # times of alerts in the last hour
         self.withheld = 0
@@ -337,6 +374,10 @@ class Alerter:
     def deliver(self, text, payload):
         """Send or queue one alert. Returns True if queued, or if every configured route worked."""
         document = {"text": text, "sentinelpot": payload}
+        with self.lock:
+            self.history.append({"at": int(time.time()), "text": text, "event": payload.get("event", ""), "src": payload.get("src", "")})
+            if self.history_path:
+                save_json(self.history_path, list(self.history))
         if self.outbox:
             self.outbox.put(document, self.routes())
             return True
@@ -369,9 +410,11 @@ class Alerter:
 
     def alive(self, sensor, now):
         """Any acceptable record, heartbeat or not, shows the sensor and the path from it work."""
-        self.heard[sensor] = now
-        if sensor in self.down:
+        with self.lock:
+            self.heard[sensor] = now
+            back = sensor in self.down
             self.down.discard(sensor)
+        if back:
             self.deliver(f"SENSOR BACK: {sensor} is reporting to {plain(self.config.name)} again.", {"event": "sensor_up", "sensor": sensor})
 
     def check_sensors(self, now):
@@ -380,7 +423,8 @@ class Alerter:
             return
         for sensor, heard in self.heard.items():
             if sensor not in self.down and now - heard >= self.config.sensor_timeout:
-                self.down.add(sensor)
+                with self.lock:
+                    self.down.add(sensor)
                 self.deliver(f"SENSOR DOWN: nothing from {sensor} for {(now - heard) // 60} min, not even a heartbeat ({plain(self.config.name)}). "
                              "Until it is back, connections to it go unnoticed. Check the sensor, the network path, that both keys match and that both clocks are right.",
                              {"event": "sensor_down", "sensor": sensor, "silent_seconds": now - heard})
@@ -397,7 +441,34 @@ class Alerter:
         self.withheld += 1
         return False
 
+    def decoy(self, record):
+        """The label of the planted decoy this record shows being used, or None."""
+        detail = record["detail"].casefold()
+        if record["kind"] == "login":
+            found = re.match(r'user="([^"]*)"', detail)
+            # DOMAIN\\name and name@domain count as name. The journal writes a backslash as \\x5c.
+            name = found.group(1).replace("\\x5c", "\\").rsplit("\\", 1)[-1].split("@", 1)[0] if found else ""
+            return self.config.decoys.get(("account", name))
+        if record["kind"] == "http":
+            return next((label for (what, token), label in self.config.decoys.items() if what == "url" and token in detail), None)
+        return None
+
     def observe(self, record, sensor, now):
+        label = self.decoy(record)
+        if label is not None:
+            # Certain, so neither the ignore list, the quiet period nor the hourly cap applies;
+            # only repeats of the same decoy from the same machine are held back.
+            if now - self.decoyed.get((label, record["src"]), -self.config.quiet) >= self.config.quiet:
+                if len(self.decoyed) >= MAX_SOURCES:
+                    self.decoyed.clear()
+                self.decoyed[label, record["src"]] = now
+                self.deliver(f"DECOY USED: {plain(label)} ({plain(self.config.name)})\n"
+                             f"{record['src']} used it against sensor {sensor}, port {record['dst_port']}, at {stamp(record['time'])}\n"
+                             f"{plain(record['detail'][:300])}\n"
+                             + (f"program: {plain(record['user_agent'][:200])}\n" if record["user_agent"] else "")
+                             + "Someone found and used this bait. Investigate that machine, and the place the decoy was left.",
+                             {"event": "decoy", "decoy": label, "sensor": sensor, **record})
+            return
         if record["kind"] not in self.config.kinds:
             return
         address = ipaddress.ip_address(record["src"])
@@ -459,6 +530,76 @@ class Alerter:
                          f"{self.config.hourly} per hour. Check the sensor journal for the full picture.", {"event": "withheld", "count": held})
 
 
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="refresh" content="15"><title>{title}</title><style>
+:root{{color-scheme:light dark;--line:light-dark(#d5dbe1,#39424c);--soft:light-dark(#5a6673,#9aa7b4);--bad:light-dark(#b3261e,#ff8a80);--good:light-dark(#1b6e3c,#7fd6a0)}}
+body{{font:16px/1.5 system-ui,sans-serif;max-width:1000px;margin:0 auto;padding:24px 16px;background:light-dark(#fff,#14181c);color:light-dark(#17202a,#e6ebf0)}}
+h1{{font-size:22px;margin:0}}h2{{font-size:17px;margin:32px 0 8px}}p{{margin:4px 0;color:var(--soft)}}.state{{font-size:18px;font-weight:600;margin:12px 0}}.bad{{color:var(--bad)}}.good{{color:var(--good)}}
+table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;vertical-align:top;padding:8px 12px 8px 0;border-bottom:1px solid var(--line)}}th{{font-size:14px;color:var(--soft)}}
+td.t{{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--soft)}}pre{{margin:0;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}}pre b{{display:block}}
+@media(max-width:600px){{.log tr,.log td{{display:block;border:0;padding:0}}.log tr{{border-bottom:1px solid var(--line);padding:10px 0}}.log th{{display:none}}}}
+</style></head><body><h1>{title}</h1><div class="state {tone}">{state}</div><p>{counts}</p>
+<h2>Sensors</h2><table><tr><th>Address</th><th>State</th><th>Last heard</th><th>Version</th></tr>{sensors}</table>
+<h2>Recent alerts</h2>{alerts}<p>Updated {now}. Refreshes every 15 seconds.</p></body></html>"""
+
+
+def ago(seconds):
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "min")):
+        if seconds >= size:
+            return f"{seconds // size} {unit} ago"
+    return "just now"
+
+
+def render(alerter, now):
+    """The console page. Everything that came from the network is escaped here."""
+    with alerter.lock:
+        history, heard, down, versions = list(alerter.history), dict(alerter.heard), set(alerter.down), dict(alerter.versions)
+    clean = html.escape
+    sensors = "".join(
+        f'<tr><td>{clean(s)}</td><td class="{"bad" if s in down else "good" if s in versions else ""}">{"Down" if s in down else "Reporting" if s in versions else "Waiting for first heartbeat"}</td>'
+        f"<td>{ago(max(0, now - t)) if s in versions or s in down else '-'}</td><td>{clean(versions.get(s, '-'))}</td></tr>" for s, t in heard.items())
+    rows = []
+    for entry in reversed(history[-100:]):
+        # Chat escaping is undone first, so the text is escaped exactly once for this page.
+        first, _, rest = html.unescape(entry["text"].replace("\u200b", "")).partition("\n")
+        tone = ' class="bad"' if entry["event"] in ("decoy", "login", "sensor_down") else ""
+        rows.append(f'<tr><td class="t">{stamp(entry["at"])}</td><td><pre><b{tone}>{clean(first)}</b>{clean(rest)}</pre></td></tr>')
+    today = [e for e in history if e["at"] > now - 86400 and e["event"] in ("hit", "login", "decoy", "summary")]
+    state, tone = (f"{len(down)} sensor(s) down", "bad") if down else ("Needs attention: alerts in the last 24 hours", "bad") if today else ("All quiet", "good")
+    waiting = len(alerter.outbox.items) if alerter.outbox else 0
+    counts = f"{len(today)} alert(s) from {len({e['src'] for e in today})} machine(s) in 24 hours; {waiting} waiting to be delivered"
+    alerts = f'<table class="log"><tr><th>Time (UTC)</th><th>Alert</th></tr>{"".join(rows)}</table>' if rows else "<p>None yet. Touch a sensor from another machine to test the chain.</p>"
+    return PAGE.format(title=clean(alerter.config.name), state=state, tone=tone, counts=counts, sensors=sensors, alerts=alerts, now=stamp(now))
+
+
+def start_console(alerter):
+    class Console(http.server.BaseHTTPRequestHandler):
+        timeout = 10
+
+        def do_GET(self):
+            # Refusing other host names stops a web page elsewhere from reading this one through DNS rebinding.
+            host = self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]")
+            status, body = (200, render(alerter, int(time.time()))) if self.path == "/" and host in ("localhost", "127.0.0.1", "::1") else (404, "not found")
+            data = body.encode()
+            self.send_response(status)
+            for name, value in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"), ("X-Frame-Options", "DENY"),
+                                ("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")):
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    class Server(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in alerter.config.console[0] else socket.AF_INET
+        daemon_threads = True
+
+    server = Server(alerter.config.console, Console)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log(f"console on http://{'[' + alerter.config.console[0] + ']' if ':' in alerter.config.console[0] else alerter.config.console[0]}:{alerter.config.console[1]}/")
+    return server
+
+
 def serve(config):
     if not config.listen:
         raise ConfigError("`listen` is not set")
@@ -476,6 +617,17 @@ def serve(config):
     alerter = Alerter(config)
     directory = os.environ.get("STATE_DIRECTORY")
     alerter.outbox = Outbox(alerter.send, os.path.join(directory, "queue.json") if directory else None)
+    if directory:
+        alerter.history_path = os.path.join(directory, "history.json")
+        try:
+            with open(alerter.history_path, encoding="utf-8") as f:
+                alerter.history.extend({k: e[k] for k in ("at", "text", "event", "src")} for e in json.load(f))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            log(f"ignoring unreadable history: {e}")
+    if config.console:
+        start_console(alerter)
     sensors = {str(s) for s in config.sensors}
     ignored, last, replayed = 0, 0.0, {}
     while not stop:
@@ -502,6 +654,9 @@ def serve(config):
                 else:
                     record["time"] = now
                 alerter.alive(origin, now)
+                if record["kind"] == "heartbeat":
+                    with alerter.lock:
+                        alerter.versions[origin] = record["detail"].replace("version=", "")[:20]
                 if record["kind"] != "heartbeat":
                     alerter.observe(record, origin, now)
         if time.monotonic() - last >= 15:
