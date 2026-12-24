@@ -28,7 +28,7 @@ CONFIG FILE (one `key = value` per line, `#` starts a comment):
     journal = PATH
     journal_max_bytes = 8M                rotated once; disk use is at most twice this
     max_sessions = 4096                   concurrent connections tracked
-    timeout_seconds = 5                   lifetime of a connection
+    timeout_seconds = 30                  close a connection idle this long
     capture = summary                     none | summary | prefix
     rate_limit_per_minute = 120           journal records per source address; 0 = unlimited
     forward = IP:PORT                     also send each record there as syslog over UDP
@@ -87,7 +87,7 @@ impl Default for Config {
             journal: "events.log".into(),
             journal_max_bytes: 8 * 1024 * 1024,
             max_sessions: 4096,
-            timeout: Duration::from_secs(5),
+            timeout: Duration::from_secs(30),
             capture: Capture::Summary,
             rate_limit_per_minute: 120,
             hostname: None,

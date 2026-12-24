@@ -9,7 +9,7 @@ RUN cargo build --release --locked --bin observer --bin status && mkdir -p /out/
 
 FROM scratch
 COPY --from=build /src/target/release/observer /src/target/release/status /
-COPY LICENSE /LICENSE
+COPY LICENSE NOTICE /
 COPY deploy/container.conf /etc/sentinelpot/observer.conf
 COPY --from=build --chown=65534:65534 /out/data /var/lib/sentinelpot
 USER 65534:65534

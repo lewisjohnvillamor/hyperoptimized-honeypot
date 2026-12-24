@@ -147,7 +147,7 @@ install -m 0755 "target/$target/release/status" "$root/usr/bin/observer-status"
 sed 's|/usr/local/bin/|/usr/bin/|g' deploy/observer.service > "$root/usr/lib/systemd/system/observer.service"
 install -m 0644 deploy/observer.conf "$root/etc/sentinelpot/observer.conf"
 common sentinelpot "$root"
-install -m 0644 README.md SECURITY.md docs/WALKTHROUGH.md docs/INTERNAL.md docs/BLOCKLIST.md "$root/usr/share/doc/sentinelpot/"
+install -m 0644 README.md NOTICE SECURITY.md docs/WALKTHROUGH.md docs/INTERNAL.md docs/BLOCKLIST.md "$root/usr/share/doc/sentinelpot/"
 build sentinelpot "$root" "$arch" "" \
     "lightweight low-interaction honeypot sensor" \
     "A single-threaded epoll sensor that listens on chosen ports, presents just enough of SSH, HTTP, FTP, SMB, RDP, MySQL, PostgreSQL, Redis or SQL Server to be taken for the real service, refuses every login, and writes one escaped line per connection to a size-bounded journal. Records can be forwarded as signed syslog over UDP. Statically linked; drops privileges before reading network input. Intended as an internal tripwire or an internet-facing scan sensor."

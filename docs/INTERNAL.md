@@ -11,7 +11,7 @@ Put a sensor on an address inside your network that no person and no system has 
         ▲ a compromised laptop scans the subnet
 ```
 
-Both parts are small. The sensor is a 470 KB binary using about 2.5 MB of memory; the alert tool is one Python file with no dependencies. They can share one machine or sit on two.
+Both parts are small. The sensor is a 560 KB binary using about 3 MB of memory; the alert tool is one Python file with no dependencies. They can share one machine or sit on two.
 
 ## 1. Choose where the sensor goes
 
@@ -205,5 +205,5 @@ Text that came from the connecting machine is cleaned before it goes into the ch
 - **It detects, it does not block.** Internal sources are private addresses, which [`sentinelpot-blocklist`](BLOCKLIST.md) deliberately never blocks; isolating an internal machine is a decision for a person.
 - **Low interaction.** It records the first thing a client sends and closes. It will not capture what an intruder would do after logging in.
 - **Records travel over UDP**, signed but not encrypted, and one lost on the way is not resent; it is still in the sensor's journal. A lasting break in the path shows up as `SENSOR DOWN`. Nothing watches the alert host itself, so include it in your ordinary monitoring.
-- **A careful intruder can recognise it.** The personas pass a service scan and a login attempt, not sustained use: versions are fixed, every login is refused, and the machine's network fingerprint is Linux even when it presents Windows services. Most internal scanning is automated or hurried and does not check.
+- **A careful intruder can still recognise it.** The personas pass a service scan and repeated login attempts, but no login ever succeeds, nothing offers TLS, and the machine's network fingerprint is Linux even when it presents Windows services. Most internal scanning is automated or hurried and does not check.
 - **Not yet exercised on a production network.** The whole chain runs under systemd on a fresh machine in CI, on loopback.

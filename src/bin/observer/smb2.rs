@@ -4,7 +4,6 @@
 //!
 //! The password proof in that message (the NTLM response) is never read or kept.
 use crate::persona::{find, u16_at, u32_at, Context, Next};
-use sentinelpot::sha256;
 
 const NEGOTIATE: u16 = 0;
 const SESSION_SETUP: u16 = 1;
@@ -52,14 +51,14 @@ fn frame(request: Option<&[u8]>, command: u16, status: u32, session: u64, body: 
     out.extend_from_slice(body);
 }
 
-pub fn negotiate_response(request: Option<&[u8]>, dialect: u16, cx: &Context, out: &mut Vec<u8>) {
+pub fn negotiate_response(request: Option<&[u8]>, dialect: u16, encrypt: bool, cx: &Context, out: &mut Vec<u8>) {
     let modern = dialect == 0x0311;
     let mut token = OFFER.to_vec();
     token.extend_from_slice(&NTLM_OID);
     let mut body = vec![65, 0, 1, 0]; // structure size; signing enabled
     body.extend_from_slice(&dialect.to_le_bytes());
-    body.extend_from_slice(&[u8::from(modern), 0]); // negotiate context count
-    body.extend_from_slice(&sha256(&[b"sentinelpot server guid", cx.host.as_bytes()])[..16]); // stable per host name
+    body.extend_from_slice(&[if modern { 1 + u8::from(encrypt) } else { 0 }, 0]); // negotiate context count
+    body.extend_from_slice(&cx.constant(b"server guid")[..16]);
     body.extend_from_slice(&(if dialect == 0x0202 { 1u32 } else { 7 }).to_le_bytes()); // DFS, leasing, large MTU
     for _ in 0..3 {
         body.extend_from_slice(&(if dialect == 0x0202 { 65_536u32 } else { 8_388_608 }).to_le_bytes());
@@ -75,7 +74,11 @@ pub fn negotiate_response(request: Option<&[u8]>, dialect: u16, cx: &Context, ou
         body.resize(context_at - 64, 0);
         // Pre-authentication integrity: SHA-512 with a 32-byte salt.
         body.extend_from_slice(&[1, 0, 38, 0, 0, 0, 0, 0, 1, 0, 32, 0, 1, 0]);
-        body.extend_from_slice(&sha256(&[&cx.nonce.to_le_bytes()]));
+        body.extend_from_slice(&cx.secret(b"salt"));
+        if encrypt {
+            // Pad to eight bytes, then encryption: AES-128-GCM.
+            body.extend_from_slice(&[0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 1, 0, 2, 0]);
+        }
     }
     frame(request, NEGOTIATE, 0, 0, &body, out);
 }
@@ -116,14 +119,22 @@ pub fn reply(data: &[u8], cx: &Context, out: &mut Vec<u8>) -> Next {
             // The newest dialect both sides know, as a real server picks.
             let best = (0..count).filter_map(|i| u16_at(request, 100 + i * 2)).filter(|d| [0x0202, 0x0210, 0x0300, 0x0302, 0x0311].contains(d)).max();
             let Some(dialect) = best else { return Next::Close };
-            negotiate_response(Some(request), dialect, cx, out);
-            Next::Continue
+            // Context type 2 is encryption; answer it only if it was asked for.
+            let mut at = u32_at(request, 92).unwrap_or(0) as usize;
+            let mut encrypt = false;
+            for _ in 0..u16_at(request, 96).unwrap_or(0).min(8) {
+                encrypt |= u16_at(request, at) == Some(2);
+                let Some(length) = u16_at(request, at.saturating_add(2)) else { break };
+                at = (at + 8 + length as usize).next_multiple_of(8);
+            }
+            negotiate_response(Some(request), dialect, encrypt, cx, out);
+            Next::Stay
         }
         Some(SESSION_SETUP) => {
             let kind = find(request, SIGNATURE).and_then(|at| u32_at(request, at + 8));
             if kind != Some(1) {
                 frame(Some(request), SESSION_SETUP, LOGON_FAILURE, 0, &[9, 0, 0, 0, 0, 0, 0, 0, 0], out);
-                return Next::Close;
+                return Next::Stay;
             }
             let mut token = ntlm_challenge(cx);
             let bare = u16_at(request, 76).and_then(|at| request.get(at as usize..)).is_some_and(|t| t.starts_with(SIGNATURE));
@@ -137,7 +148,7 @@ pub fn reply(data: &[u8], cx: &Context, out: &mut Vec<u8>) -> Next {
             body.extend_from_slice(&(token.len() as u16).to_le_bytes());
             body.extend_from_slice(&token);
             frame(Some(request), SESSION_SETUP, MORE_PROCESSING, cx.nonce | 1, &body, out);
-            Next::Continue
+            Next::Stay
         }
         _ => Next::Close,
     }

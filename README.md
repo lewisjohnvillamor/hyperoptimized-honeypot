@@ -2,8 +2,8 @@
 
 A small, low-interaction honeypot sensor for Linux. It listens on the ports you choose, pretends just enough to make scanners and bots reveal themselves, and writes one line per connection to a size-bounded journal.
 
-- **One static binary, one dependency.** About 470 KB, built from this repository plus the `libc` crate. No runtime, no database, no interpreter.
-- **Fixed footprint.** About 2.5 MB of memory and at most 16 MB of disk with default settings, whatever the traffic.
+- **One static binary, one dependency.** About 560 KB, built from this repository plus the `libc` crate. No runtime, no database, no interpreter.
+- **Bounded footprint.** About 3 MB of memory in normal use, at most about 40 MB under a deliberate attack, and at most 16 MB of disk.
 - **Cannot be blinded or filled up.** Thousands of idle connections do not stop it observing new ones, and one noisy source cannot push everyone else out of the journal.
 - **Contained.** Drops root before reading from the network, never opens outbound connections, never executes or stores what it receives beyond a short escaped summary.
 
@@ -125,7 +125,7 @@ journal = /var/lib/sentinelpot/events.log
 | `journal` | `events.log` | Journal path. A `.previous` file is kept beside it. |
 | `journal_max_bytes` | `8M` | Size at which the journal rotates. Disk use is at most twice this. |
 | `max_sessions` | `4096` | Connections tracked at once. When full, the oldest is dropped. |
-| `timeout_seconds` | `5` | How long a connection may stay open. |
+| `timeout_seconds` | `30` | Close a connection after this long without activity. A connection that sends nothing is journaled after 3 seconds, whatever this says. |
 | `capture` | `summary` | `none`, `summary` or `prefix`; see below. |
 | `rate_limit_per_minute` | `120` | Journal records per source address per minute; login attempts have a separate budget of the same size, so a flood cannot hide one. `0` disables. |
 | `forward = IP:PORT` | off | Also send each record to a syslog collector over UDP. See [Forward records](#forward-records). |
@@ -135,33 +135,36 @@ journal = /var/lib/sentinelpot/events.log
 
 Unknown settings and malformed values are errors with a line number; the observer refuses to start rather than guess.
 
-**Personas** decide what a port says. Each says just enough to be taken for the real service, refuses the login, and stops.
+**Personas** decide what a port says. Each holds the conversation a real client expects up to the login, refuses it after a realistic pause, and allows as many further tries as the original.
 
-| Persona | Usual port | Behaviour | Identified by `nmap -sV` as |
+| Persona | Usual port | Presents | Identified by `nmap -sV` as |
 |---|---|---|---|
-| `http` | 80, 8080 | Answers any HTTP request with an empty `404`. | http |
-| `weblogin` | 80, 8080 | A sign-in page titled with `hostname`; refuses every account. | not checked |
-| `ssh` | 22 | Sends an OpenSSH banner, so clients reply with their identification string. | OpenSSH 9.6p1 Ubuntu |
-| `telnet` | 23 | Asks for a login and a password, then says "Login incorrect". | telnet (unconfirmed) |
-| `ftp` | 21 | vsftpd banner; asks for a password, then refuses it. | vsftpd 3.0.5 |
-| `mysql` | 3306 | MySQL handshake with a fresh salt; answers a login with "Access denied". | MySQL 5.7.42 |
-| `postgres` | 5432 | Declines TLS, then reports "too many clients". | PostgreSQL DB 14.1 - 14.5 |
-| `redis` | 6379 | Answers every command with "NOAUTH Authentication required". | not labelled by nmap 7.94 |
-| `smb` | 445 | Negotiates SMB1 to SMB 3.1.1, issues an NTLM challenge, then refuses the login. Presents itself as `hostname`. | Microsoft Windows 7 - 10 microsoft-ds |
-| `rdp` | 3389 | Confirms the Remote Desktop connection request. | Microsoft Terminal Services |
-| `mssql` | 1433 | SQL Server pre-login, then "Login failed for user". | Microsoft SQL Server 2019 15.00.2000 |
-| `raw` | any | Sends nothing unprompted; still answers HTTP. | - |
+| `ssh` | 22 | OpenSSH 9.6. Completes the encrypted handshake, takes passwords and keys, refuses them all. | OpenSSH 9.6p1 Ubuntu 3ubuntu13.20 |
+| `http` | 80, 8080 | A freshly installed nginx 1.24 with its welcome page | nginx 1.24.0 (Ubuntu) |
+| `weblogin` | 80, 8080 | A sign-in page titled with `hostname`, behind nginx | nginx 1.24.0 (Ubuntu) |
+| `telnet` | 23 | BusyBox telnet daemon with an Ubuntu login | BusyBox telnetd 1.14.0 or later |
+| `ftp` | 21 | vsftpd 3.0.5 | vsftpd 3.0.5 |
+| `mysql` | 3306 | MySQL 8.0 | MySQL 8.0.46-0ubuntu0.24.04.6 |
+| `postgres` | 5432 | PostgreSQL 16 with password logins | PostgreSQL DB 9.6.0 or later |
+| `redis` | 6379 | Redis 7.0 that requires a password | Redis key-value store |
+| `smb` | 445 | Windows file sharing, SMB 2.0.2 to 3.1.1, NTLM login; SMB1 is off | microsoft-ds? |
+| `rdp` | 3389 | Remote Desktop requiring network-level login | Microsoft Terminal Services |
+| `mssql` | 1433 | SQL Server 2019 | Microsoft SQL Server 2019 15.00.2000 |
+| `raw` | any | Nothing unprompted; still answers HTTP | - |
 
-The last column is what nmap 7.94 reported against a running sensor. `smbclient`, `psql`, `redis-cli`, Impacket, SQL Server and MySQL client libraries and Python's `ftplib` were also pointed at it and each reported an ordinary refusal from what it took to be a real server.
+**How close is it?** The Linux personas were built by recording the genuine programs of Ubuntu 24.04 and are checked against them with `tools/compare_real.py`, which sends both the same bytes and prints every difference, including pauses. The answers are byte for byte the same except that the decoys do not offer encryption for MySQL and PostgreSQL, and offer neither post-quantum key exchange nor RSA and ECDSA host keys for SSH. The Windows personas follow the published protocols and satisfy `smbclient`, Impacket and a SQL Server client, but have **not** been compared with a real Windows.
 
-**Login attempts are recorded by name, never by password.** When a client names an account over SMB, RDP, SQL Server, MySQL, PostgreSQL, FTP, telnet or the sign-in page, a second record of kind `login` follows, with whatever else the client reveals about itself:
+Each installation has its own identity (SSH host key, server identifiers, installation date), kept in `identity.key` beside the journal, so that sensors cannot be matched to each other.
+
+**Login attempts are recorded by name, never by password.** When a client names an account over SSH, SMB, RDP, SQL Server, MySQL, PostgreSQL, FTP, telnet or the sign-in page, a second record of kind `login` follows, with whatever else the client reveals about itself:
 
 ```text
 login  496  user="jdoe" domain="CORP" host="LAPTOP7"
 login  194  user="sa" host="laptop7" app="sqlcmd"
+login   60  user="deploy" client="OpenSSH_9.6p1 Ubuntu-3ubuntu13.20"
 ```
 
-On an internal sensor this is the most useful line there is: it says whose credentials are in the wrong hands. Passwords and password hashes sent in the same exchange are answered and discarded. The first message of every connection is journaled; later ones are not, apart from the account name.
+On an internal sensor this is the most useful line there is: it says whose credentials are in the wrong hands. Passwords and password hashes sent in the same exchange are answered and discarded. The first message of every connection is journaled; later ones are not, apart from account names and further HTTP requests.
 
 **Capture levels** decide what is kept besides addresses, ports, kind and byte count:
 
@@ -290,7 +293,7 @@ What not to do:
 
 | Resource | Expectation |
 |---|---|
-| Memory | About 2.5 MB resident, constant. The unit caps it at 64 MB. |
+| Memory | About 3 MB. If an attacker fills all 4,096 connections with unfinished requests, about 40 MB; the unit caps it at 64 MB. |
 | Disk | At most 16 MB (two 8 MB files). A record is typically under 120 bytes and never more than about 1.8 KB. |
 | CPU | 10 to 17 µs per connection in the measurements below. An internet-facing sensor seeing a few connections per second uses effectively none. |
 | Descriptors | `max_sessions` plus about 16. The unit allows 8,192. |
@@ -319,6 +322,7 @@ How to read this:
 - These are loopback numbers with the load generator competing for the same cores. They rank the servers; they are not capacity figures for your host. Nothing here has been measured on a real network interface. CPU per request is the column that transfers best.
 - 8,000 idle connections exceed the 4,096-session table, so the observer keeps evicting, journaling each eviction, while the client keeps reconnecting. Its throughput falls below Go's there. Go holds every connection instead and uses 80 times the memory. Raise `max_sessions` if you prefer that trade.
 - OpenCanary logs more per request and emulates more services. The comparison shows cost per connection, not equivalent features.
+- These figures were taken with version 0.2. Since 0.6 the replies are complete nginx pages and cost roughly 15% more processor time per request.
 - Under load the observer makes four system calls per connection (`accept4`, `recv`, `send`, `close`) and spends about 98% of its CPU inside the kernel's TCP stack. System-call entry is about 2% of the cost, so an io_uring version would not be measurably faster and is not planned.
 
 Reproduce with `python3 bench/run.py`; see [bench/README.md](bench/README.md).
@@ -339,6 +343,7 @@ What the observer does to protect the host it runs on:
 | Log injection, terminal escapes, HTML injection in reports | Journal fields are escaped to printable ASCII; `tools/report.py` HTML-escapes every value. |
 | Journal exposure | Created with mode `0640`, never written through a symlink. |
 | Forged records driving a downstream blocker | Optional HMAC-SHA256 signature on every forwarded record; the key is root-only on disk. |
+| SSH handshakes used to exhaust the processor | Half a millisecond each, and at most 200 per second. |
 | Supply chain | One direct dependency (`libc`), pinned by `Cargo.lock`. |
 
 ### Before exposing it to the internet
@@ -355,7 +360,7 @@ What the observer does to protect the host it runs on:
 ```sh
 docker build -t sentinelpot .
 docker run -d --name sentinelpot --read-only --cap-drop ALL --security-opt no-new-privileges \
-    -p 80:80 -p 445:445 -p 3389:3389 -v sentinelpot:/var/lib/sentinelpot sentinelpot
+    -p 80:80 -p 3306:3306 -p 5432:5432 -v sentinelpot:/var/lib/sentinelpot sentinelpot
 docker exec sentinelpot /status /var/lib/sentinelpot/events.log
 ```
 
@@ -374,6 +379,7 @@ Started as root, the observer binds its ports, switches to `run_as` (default `65
 
 ```sh
 cargo test --release                 # unit tests
+python3 tools/compare_real.py 31000 32000   # decoys against the genuine programs, if you have them running
 python3 tests/observer_smoke.py      # observer integration tests against target/release
 python3 tests/blocklist_test.py      # ufw blocklist collector
 python3 tests/alert_test.py          # alert collector, including observer-to-webhook end to end
@@ -383,7 +389,7 @@ The integration tests cover each persona, journal escaping, capture levels, an i
 
 Build the Debian packages locally with `scripts/package-deb.sh` (add `aarch64-unknown-linux-musl` for ARM); they land in `dist/`. `sudo tests/deb_test.sh` installs, exercises and purges them, and on a machine with systemd running also starts the services and checks their sandboxing. Run it only on a disposable machine.
 
-Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.5.1 && git push origin v0.5.1`). The release workflow tests, builds the archives and Debian packages for both architectures, installs and runs the packages under systemd, and attaches everything with checksums.
+Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.6.0 && git push origin v0.6.0`). The release workflow tests, builds the archives and Debian packages for both architectures, installs and runs the packages under systemd, and attaches everything with checksums.
 
 `cargo build --release --features uring` also builds `sentinelpot-uring`, an experimental io_uring sensor that only counts connections. It is not installed and is the only code that uses the optional `io-uring` crate.
 
@@ -394,8 +400,10 @@ Licensed under the [Apache License 2.0](LICENSE). To report a vulnerability, see
 ## Known limits
 
 - Linux only, one thread, one process.
-- Low interaction: at most six short exchanges per connection, always ending in a refusal. No TLS handshake, shell, or successful login.
-- Personas are recognisable to a careful attacker. Versions and banners are fixed, `ssh` closes before key exchange, so it learns no account names, `rdp` closes after the first exchange, and an operating-system fingerprint of the machine will say Linux whatever the personas claim. Choose personas that tell one story per sensor.
+- Low interaction: every login is refused. There is no shell and no file to open.
+- A careful attacker can still tell. TLS is not offered anywhere, so `rdp` ends where encryption would start. The software versions are those of late 2026 and will age. An operating-system fingerprint says Linux whatever the Windows personas claim. Choose personas that tell one story per sensor.
+- The SSH cryptography in `src/bin/observer/crypto.rs` is written for this decoy: correct against the published test vectors and OpenSSH, but not hardened against timing attacks. It protects only the attacker's own session. Do not reuse it.
+- At most 200 SSH handshakes per second are completed; beyond that connections are closed, so that a flood cannot take the processor.
 - Release archives are built and tested for x86_64 and ARM64; the ARM64 build has only been run under emulation.
 - A request that arrives split across packets is classified from its first packet only.
 - The per-source budget is best-effort: it uses a fixed 4,096-entry table, so two sources that share an entry reset each other's count.

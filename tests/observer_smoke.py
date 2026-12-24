@@ -96,15 +96,15 @@ def test_protocols_and_journal(tmp):
         request = b"GET /admin?x=1 HTTP/1.1\r\nHost: localhost\r\nUser-Agent: smoke/1.0\r\nAuthorization: Basic c2VjcmV0\r\n\r\n"
         assert exchange(web, request).startswith(b"HTTP/1.1 404")
         # Bytes that would forge a second record or drive a terminal must be neutralised.
-        assert exchange(web, b"GET /a\tb\x1b[2J HTTP/1.1\r\nUser-Agent: evil\\\x00\r\n\r\n").startswith(b"HTTP/1.1 404")
+        assert exchange(web, b"GET /a\tb\x1b[2J HTTP/1.1\r\nHost: x\r\nUser-Agent: evil\\\x00\r\n\r\n").startswith(b"HTTP/1.1 400")
         # A request larger than one read must still get its answer, not a reset.
-        assert exchange(web, b"POST /upload HTTP/1.1\r\nX-Pad: " + b"a" * 8000 + b"\r\n\r\n").startswith(b"HTTP/1.1 404")
-        assert exchange(web, b"\x16\x03\x01\x00\x05hello") == b""
-        assert exchange(web, b"*1\r\n$4\r\nINFO\r\n") == b""
+        assert exchange(web, b"POST /upload HTTP/1.1\r\nHost: x\r\nX-Pad: " + b"a" * 8000 + b"\r\n\r\n").startswith(b"HTTP/1.1 404")
+        assert exchange(web, b"\x16\x03\x01\x00\x05hello").startswith(b"HTTP/1.1 400")
+        assert exchange(web, b"*1\r\n$4\r\nINFO\r\n").startswith(b"HTTP/1.1 400")
         with socket.create_connection(("127.0.0.1", ssh), timeout=3) as s:
             assert s.recv(256).startswith(b"SSH-2.0-OpenSSH")
             s.sendall(b"SSH-2.0-libssh_0.9.6\r\n")
-            assert s.recv(256) == b""
+            assert b"curve25519-sha256" in s.recv(2048), "key exchange starts at once"
         with socket.create_connection(("127.0.0.1", telnet), timeout=3) as s:
             assert b"login: " in s.recv(256)
             s.sendall(b"root\r\n")
@@ -143,7 +143,7 @@ def test_service_personas(tmp):
         port = dict(zip(names, ports))
 
         client = ftplib.FTP()
-        assert client.connect("127.0.0.1", port["ftp"], timeout=3) == "220 (vsFTPd 3.0.5)"
+        assert client.connect("127.0.0.1", port["ftp"], timeout=8) == "220 (vsFTPd 3.0.5)"
         try:
             client.login("admin", "ftp-secret-pw")
             raise AssertionError("ftp login must be refused")
@@ -153,11 +153,14 @@ def test_service_personas(tmp):
         with socket.create_connection(("127.0.0.1", port["mysql"]), timeout=3) as s:
             hello = s.recv(1024)
             assert int.from_bytes(hello[:3], "little") == len(hello) - 4 and hello[3:5] == b"\x00\x0a"
-            assert hello[5:].startswith(b"5.7.42-0ubuntu0.18.04.1\0") and hello.endswith(b"mysql_native_password\0")
-            login = bytes(32) + b"root\0" + b"\x14" + b"h" * 20 + b"mysql_native_password\0"
+            assert hello[5:].startswith(b"8.0.46-0ubuntu0.24.04.6\0") and hello.endswith(b"caching_sha2_password\0")
+            login = bytes(32) + b"app\0" + b"\x14" + b"h" * 20 + b"mysql_native_password\0"
             s.sendall(len(login).to_bytes(3, "little") + b"\x01" + login)
+            switch = s.recv(1024)
+            assert switch[3:5] == b"\x02\xfe" and b"mysql_native_password\0" in switch
+            s.sendall(b"\x14\0\0\x03" + b"h" * 20)
             error = s.recv(1024)
-            assert error[3:7] == b"\x02\xff\x15\x04" and error[7:] == b"#28000Access denied for user 'root'@'127.0.0.1' (using password: YES)"
+            assert error[3:7] == b"\x04\xff\x15\x04" and error[7:] == b"#28000Access denied for user 'app'@'127.0.0.1' (using password: YES)"
             assert s.recv(16) == b""
         with socket.create_connection(("127.0.0.1", port["mysql"]), timeout=3) as s:
             other = s.recv(1024)
@@ -168,9 +171,15 @@ def test_service_personas(tmp):
             assert s.recv(16) == b"N"
             startup = b"user\0postgres\0database\0postgres\0\0"
             s.sendall(struct.pack(">II", len(startup) + 8, 196608) + startup)
+            assert s.recv(1024) == b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0"
+            first = b"SCRAM-SHA-256\0\0\0\0\x0dn,,n=,r=nonce"
+            s.sendall(b"p" + struct.pack(">I", len(first) + 4) + first)
+            challenge = s.recv(1024)
+            assert challenge[5:9] == b"\0\0\0\x0b" and challenge[9:].startswith(b"r=nonce") and challenge.endswith(b",i=4096")
+            s.sendall(b"p\0\0\0\x08c=bi")
             error = s.recv(1024)
             assert error[:1] == b"E" and struct.unpack(">I", error[1:5])[0] == len(error) - 1
-            assert b"C53300\0Msorry, too many clients already\0" in error and s.recv(16) == b""
+            assert b"C28P01\0Mpassword authentication failed for user \"postgres\"\0" in error and s.recv(16) == b""
 
         with socket.create_connection(("127.0.0.1", port["redis"]), timeout=3) as s:
             s.sendall(b"*1\r\n$4\r\nPING\r\n")
@@ -184,12 +193,12 @@ def test_service_personas(tmp):
 
         dialects = b"".join(b"\x02" + d + b"\0" for d in (b"PC NETWORK PROGRAM 1.0", b"MICROSOFT NETWORKS 1.03", b"MICROSOFT NETWORKS 3.0", b"LANMAN1.0", b"LM1.2X002", b"Samba", b"NT LANMAN 1.0", b"NT LM 0.12"))
         negotiate = b"\xffSMBr\0\0\0\0\x08\x01\x40" + bytes(14) + b"\x40\x06\0\0\x01\0" + b"\0" + struct.pack("<H", len(dialects)) + dialects
+        assert exchange(port["smb"], struct.pack(">I", len(negotiate)) + negotiate) == b"", "SMB1 alone is refused, as by any current Windows"
+        dialects += b"\x02SMB 2.???\0"
+        negotiate = negotiate[:33] + struct.pack("<H", len(dialects)) + dialects
         smb = exchange(port["smb"], struct.pack(">I", len(negotiate)) + negotiate)
-        windows = re.compile(rb"^\0\0\0.\xffSMBr\0\0\0\0\x88\x01@\0\0\0\0\0\0\0\0\0\0\0\0\0\0@\x06\0\0\x01\0\x11\x07\0.\n\0\x01\0\x04\x11\0\0\0\0\x01\0\0\0\0\0\xfc\xe3\x01\0.{21}((?:..)*)\0\0((?:..)*)\0\0", re.S)
-        match = windows.match(smb)
-        assert match and struct.unpack(">I", smb[:4])[0] == len(smb) - 4, smb
-        assert match.group(1).decode("utf-16-le") == "WORKGROUP" and match.group(2).decode("utf-16-le") == "FS02"
-        assert exchange(port["smb"], b"\0\0\0\x04\xfeSMB") == b"", "an SMB2-only client gets no reply"
+        assert smb[4:8] == b"\xfeSMB" and smb[72:74] == b"\xff\x02" and struct.unpack(">I", smb[:4])[0] == len(smb) - 4, smb
+        assert exchange(port["smb"], b"\0\0\0\x04\xfeSMB") == b"", "a malformed SMB2 message gets no reply"
 
         prelogin = bytes.fromhex("1201003400000000000015000601001b000102001c000c0300280004ff080001550000004d5353514c53657276657200480f0000")
         mssql = exchange(port["mssql"], prelogin)
@@ -197,12 +206,12 @@ def test_service_personas(tmp):
 
         text = journal.read_text()
         rows = records(journal)
-        # One record per connection: nine connections, of which one (the second MySQL one) sent nothing.
+        # One record per connection: ten connections, of which one (the second MySQL one) sent nothing.
         # Those that named an account add a login record.
         logins = [r[6] for r in rows if r[4] == "login"]
-        assert logins == ['user="admin"', 'user="root"', 'user="postgres" database="postgres"', 'user="nmap"'], logins
+        assert logins == ['user="admin"', 'user="app"', 'user="postgres" database="postgres"', 'user="nmap"'], logins
         rows = [r for r in rows if r[4] != "login"]
-        assert [r[4] for r in rows].count("tcp") == 8 and [r[4] for r in rows].count("silent") == 1 and len(rows) == 9, rows
+        assert [r[4] for r in rows].count("tcp") == 9 and [r[4] for r in rows].count("silent") == 1 and len(rows) == 10, rows
         assert "USER admin" in text, "the first message is journaled"
         assert "ftp-secret-pw" not in text and "redis-secret-pw" not in text, "later messages, which carry passwords, are never journaled"
 
@@ -218,14 +227,19 @@ def test_logins_name_the_account_not_the_password(tmp):
             s.sendall(b"\xff\xfb\x18")          # option negotiation alone must not count as the user name
             time.sleep(.2)
             s.sendall(b"root\r\n")
-            assert s.recv(64) == b"Password: "
+            assert s.recv(64) == b"root\r\nPassword: "
+            started = time.monotonic()
+            s.settimeout(6)
             s.sendall(b"SecretPw1\r\n")
-            assert b"Login incorrect" in s.recv(64)
+            answer = b""
+            while b"login: " not in answer:
+                answer += s.recv(64)
+            assert b"Login incorrect" in answer and time.monotonic() - started > 1.5, "a refusal takes time, and allows another try"
         page = exchange(web, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         head, body = page.split(b"\r\n\r\n", 1)
         assert head.startswith(b"HTTP/1.1 200") and b"fs02 administration" in body and b"Content-Length: %d" % len(body) in head
-        assert exchange(web, b"GET /favicon.ico HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404")
-        assert exchange(web, b"POST /login HTTP/1.1\r\n\r\nusername=admin%40corp&password=SecretPw1").startswith(b"HTTP/1.1 401")
+        assert exchange(web, b"GET /favicon.ico HTTP/1.1\r\nHost: x\r\n\r\n").startswith(b"HTTP/1.1 404")
+        assert exchange(web, b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 40\r\n\r\nusername=admin%40corp&password=SecretPw1").startswith(b"HTTP/1.1 401")
 
         texts = ["laptop7", "sa", "SecretPw1", "sqlcmd"]
         table, blob = b"", b""
@@ -251,11 +265,63 @@ def test_logins_name_the_account_not_the_password(tmp):
         assert logins[:3] == ['user="root"', 'user="admin@corp"', 'user="sa" host="laptop7" app="sqlcmd"'], logins
         assert all(l.startswith('user="jdoe" domain="CORP"') for l in logins[3:]) and "SecretPw1" not in text
         summary = json.loads(subprocess.run([STATUS, "--json", str(journal)], capture_output=True, text=True, check=True).stdout)
-        assert summary["kinds"]["login"] == len(logins) + 1 and summary["top_logins"]
+        assert summary["kinds"]["login"] == len(logins) and summary["top_logins"]
     with observer(tmp, {"rate_limit_per_minute": 0, "capture": "none", "journal": str(pathlib.Path(tmp) / "none.log")}, ("ftp",)) as (ports, _, _):
         exchange(ports[0], b"USER bob\r\n")
         time.sleep(.2)
         assert "bob" not in (pathlib.Path(tmp) / "none.log").read_text(), "capture = none keeps no names"
+
+
+def test_ssh_with_a_real_client(tmp):
+    import shutil
+    if not shutil.which("ssh"):
+        print("  (skipped: no ssh client)")
+        return
+    tmp = pathlib.Path(tmp)
+    ask = tmp / "ask"
+    ask.write_text("#!/bin/sh\necho SecretPw1\n")
+    ask.chmod(0o755)
+    environment = {**os.environ, "SSH_ASKPASS": str(ask), "SSH_ASKPASS_REQUIRE": "force", "HOME": str(tmp)}
+    known = tmp / "known"
+
+    def attempt(port, user, *options):
+        command = ["ssh", "-F", "/dev/null", "-p", str(port), "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known}", "-o", "NumberOfPasswordPrompts=1", *options, f"{user}@127.0.0.1", "true"]
+        return subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    ciphers = ["chacha20-poly1305@openssh.com", "aes128-ctr", "aes256-ctr", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com"]
+    with observer(tmp, {"rate_limit_per_minute": 0}, ("ssh",)) as (ports, journal, _):
+        attempt(ports[0], "first").communicate(timeout=20)
+        key = known.read_text().split()[-1]
+        started = time.monotonic()
+        clients = [attempt(ports[0], f"user{i}", "-c", c, "-m", m) for i, (c, m) in enumerate((c, m) for c in ciphers for m in ("hmac-sha2-256", "hmac-sha2-512-etm@openssh.com"))]
+        for client in clients:
+            output = client.communicate(timeout=20)[0]
+            assert "Permission denied (publickey,password)" in output, output
+        assert 1.5 < time.monotonic() - started < 15, "ten clients wait side by side"
+        text = journal.read_text()
+        assert all(f'user="user{i}" client="OpenSSH' in text for i in range(10)) and "SecretPw1" not in text, text
+    # The host key belongs to the installation: the same after a restart, another elsewhere.
+    known.unlink()
+    with observer(tmp, {}, ("ssh",)) as (ports, _, _):
+        attempt(ports[0], "x", "-o", "BatchMode=yes").communicate(timeout=20)
+        assert known.read_text().split()[-1] == key
+    (tmp / "identity.key").unlink()
+    known.unlink()
+    with observer(tmp, {}, ("ssh",)) as (ports, _, _):
+        attempt(ports[0], "x", "-o", "BatchMode=yes").communicate(timeout=20)
+        assert known.read_text().split()[-1] != key
+        assert stat.S_IMODE((tmp / "identity.key").stat().st_mode) == 0o600
+
+
+def test_silence_is_reported_early_and_every_web_request_is_recorded(tmp):
+    with observer(tmp, {"rate_limit_per_minute": 0, "timeout_seconds": 60}) as (ports, journal, _):
+        with socket.create_connection(("127.0.0.1", ports[0]), timeout=3) as s:
+            time.sleep(3.6)
+            assert [r[4] for r in records(journal)] == ["silent"], "without waiting for the connection to end"
+            for path in (b"/a", b"/b", b"/c"):
+                s.sendall(b"GET " + path + b" HTTP/1.1\r\nHost: x\r\n\r\n")
+                assert s.recv(2048).startswith(b"HTTP/1.1 404")
+        assert [r[6].split()[1] for r in records(journal) if r[4] == "http"] == ["/a", "/b", "/c"]
+        assert [r[4] for r in records(journal)].count("silent") == 1
 
 
 def test_scans_floods_and_split_forms(tmp):
@@ -265,7 +331,7 @@ def test_scans_floods_and_split_forms(tmp):
         client = http.client.HTTPConnection("127.0.0.1", web, timeout=3)
         client.request("POST", "/login", b"username=split&password=SecretPw1")   # headers and body in separate packets
         assert client.getresponse().status == 401
-        for stray in (b"GET / HTTP/1.1\r\n\r\n", b"\x16\x03\x01\x02\x00\x01\x00"):
+        for stray in (b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", b"\x16\x03\x01\x02\x00\x01\x00"):
             exchange(telnet, stray)
         for _ in range(20):
             exchange(ftp, b"NOOP\r\n")
@@ -310,7 +376,7 @@ def test_forwarding_sends_syslog_json(tmp):
             assert event["detail"] == 'GET /"quoted"\\x09 HTTP/1.1' and event["user_agent"] == "fwd/1"
             # The per-source budget applies to forwarding too: 3 records, one marker, then silence.
             for _ in range(10):
-                exchange(ports[0], b"GET / HTTP/1.1\r\n\r\n")
+                exchange(ports[0], b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
             kinds = []
             collector.settimeout(.5)
             try:
@@ -364,7 +430,7 @@ def test_signed_forwarding_verifies_in_the_collector(tmp):
 def test_forwarding_to_dead_collector_is_harmless(tmp):
     with observer(tmp, {"rate_limit_per_minute": 0, "forward": f"127.0.0.1:{free_port()}"}) as (ports, journal, proc):
         for _ in range(200):
-            assert exchange(ports[0], b"GET /nobody-listening HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404")
+            assert exchange(ports[0], b"GET /nobody-listening HTTP/1.1\r\nHost: x\r\n\r\n").startswith(b"HTTP/1.1 404")
         assert proc.poll() is None and len(records(journal)) == 200
 
 
@@ -375,7 +441,7 @@ def test_idle_flood_does_not_blind(tmp):
             for _ in range(5000):
                 idle.append(socket.create_connection(("127.0.0.1", ports[0]), timeout=2))
             started = time.monotonic()
-            assert exchange(ports[0], b"GET /flooded HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404")
+            assert exchange(ports[0], b"GET /flooded HTTP/1.1\r\nHost: x\r\n\r\n").startswith(b"HTTP/1.1 404")
             assert time.monotonic() - started < 1, "observer stalled behind idle connections"
             assert len(os.listdir(f"/proc/{proc.pid}/fd")) < 1100, "session bound exceeded"
         finally:
@@ -386,7 +452,7 @@ def test_idle_flood_does_not_blind(tmp):
 def test_rate_limit_protects_journal(tmp):
     with observer(tmp, {"rate_limit_per_minute": 5}) as (ports, journal, _):
         for _ in range(40):
-            assert exchange(ports[0], b"GET / HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404"), "limited sources are still answered"
+            assert exchange(ports[0], b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").startswith(b"HTTP/1.1 200"), "limited sources are still answered"
         kinds = [line.split("\t")[4] for line in journal.read_text().splitlines()]
         # Usually one window; a minute boundary mid-test can start a second.
         assert kinds.count("ratelimited") in (1, 2) and len(kinds) <= 12, kinds
@@ -395,7 +461,7 @@ def test_rate_limit_protects_journal(tmp):
 def test_rotation_bounds_disk_use(tmp):
     with observer(tmp, {"rate_limit_per_minute": 0, "journal_max_bytes": 4096}) as (ports, journal, _):
         for _ in range(300):
-            exchange(ports[0], b"GET /rotate HTTP/1.1\r\n\r\n")
+            exchange(ports[0], b"GET /rotate HTTP/1.1\r\nHost: x\r\n\r\n")
         time.sleep(.2)
         previous = journal.with_suffix(".previous")
         assert 0 < journal.stat().st_size <= 4096 and 0 < previous.stat().st_size <= 4096
@@ -415,7 +481,7 @@ def test_root_is_dropped(tmp):
         fields = dict(l.split(":\t", 1) for l in pathlib.Path(f"/proc/{proc.pid}/status").read_text().splitlines() if ":\t" in l)
         assert set(fields["Uid"].split()) == {"4242"} and set(fields["Gid"].split()) == {"4243"}, fields["Uid"]
         assert fields["Groups"].strip() == "" and fields["NoNewPrivs"].strip() == "1"
-        assert exchange(ports[0], b"GET / HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 404")
+        assert exchange(ports[0], b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").startswith(b"HTTP/1.1 200")
         assert journal.stat().st_uid == 4242
     # A journal directory the service identity cannot write must fail at startup, not later.
     # Run directly rather than through observer(): the port is bound for an instant before

@@ -9,19 +9,24 @@
 //! what it receives beyond classifying the first bytes, and drops privileges
 //! before it reads a single byte from the network.
 mod config;
+mod crypto;
 mod forward;
 mod journal;
 mod limiter;
 mod persona;
 mod smb2;
+mod ssh;
 
 use config::{Capture, Command, Config};
-use persona::{Context, Next, Persona, MAX_STEPS};
+use crypto::SigningKey;
+use persona::{Context, Next, Persona, State, MAX_STEPS};
+use std::cell::Cell;
+use std::cmp::Reverse;
 use forward::{Fields, Forwarder};
 use journal::Journal;
 use limiter::{Admit, Limiter};
 use sentinelpot::escape_into;
-use std::collections::VecDeque;
+use std::collections::{BinaryHeap, VecDeque};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 use std::os::fd::{AsRawFd, RawFd};
@@ -165,6 +170,17 @@ impl Log {
     }
 }
 
+/// Connections that say nothing are journaled after this long, not when they end,
+/// so that an alert does not wait for a patient scanner.
+const QUIET: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Recorded {
+    No,
+    AsSilent,
+    Yes,
+}
+
 /// One tracked connection. `fd < 0` marks a free slot.
 #[derive(Clone, Copy)]
 struct Session {
@@ -172,15 +188,15 @@ struct Session {
     generation: u32,
     /// Client messages answered so far.
     step: u8,
-    /// Where the persona's conversation stands; see `persona::Next`.
-    stage: u8,
-    recorded: bool,
+    recorded: Recorded,
+    /// When the connection is closed for inactivity.
+    deadline: Option<Instant>,
     listener: u16,
     port: u16,
     address: IpAddr,
 }
 
-const FREE: Session = Session { fd: -1, generation: 0, step: 0, stage: 0, recorded: false, listener: 0, port: 0, address: IpAddr::V4(Ipv4Addr::UNSPECIFIED) };
+const FREE: Session = Session { fd: -1, generation: 0, step: 0, recorded: Recorded::No, deadline: None, listener: 0, port: 0, address: IpAddr::V4(Ipv4Addr::UNSPECIFIED) };
 
 struct Bound {
     socket: TcpListener,
@@ -188,13 +204,50 @@ struct Bound {
     persona: Persona,
 }
 
+/// What makes this installation itself: kept across restarts, different on every machine.
+struct Identity {
+    seed: [u8; 32],
+    host_key: SigningKey,
+}
+
+impl Identity {
+    /// Read the seed beside the journal, or make one. Without a place to keep it
+    /// the sensor still works, but shows a new SSH host key after each restart.
+    fn load(journal: &std::path::Path) -> Self {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = journal.with_file_name("identity.key");
+        let mut seed = [0u8; 32];
+        let known = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path).and_then(|mut f| f.read_exact(&mut seed)).is_ok();
+        if !known {
+            let made = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)).and_then(|()| {
+                let _ = std::fs::remove_file(&path);
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(&seed)
+            });
+            if let Err(e) = made {
+                eprintln!("observer: cannot keep an identity in {}: {e}; the SSH host key will change at every start", path.display());
+            }
+        }
+        Self { seed, host_key: SigningKey::new(&sentinelpot::sha256(&[&seed, b"ssh host key"])) }
+    }
+}
+
 struct Observer {
     epoll: RawFd,
     listeners: Vec<Bound>,
     sessions: Vec<Session>,
     free: Vec<u32>,
-    /// Every session has the same lifetime, so arrival order is deadline order.
+    /// Per slot, what the persona remembers of the conversation.
+    states: Vec<State>,
+    /// Every pause until a deadline is equally long, so the order of entry is deadline order.
+    /// Activity adds a new entry; older ones for the same session no longer match its deadline.
     deadlines: VecDeque<(u32, u32, Instant)>,
+    /// Sessions that have sent nothing, and when to journal that.
+    quiet: VecDeque<(u32, u32, Instant)>,
+    /// Answers held back for a pause: when, slot, generation, whether to close after.
+    paused: BinaryHeap<Reverse<(Instant, u32, u32, bool)>>,
+    identity: Identity,
+    exchanges: Cell<u32>,
     timeout: Duration,
     log: Log,
     scratch: Box<[u8; SCRATCH]>,
@@ -258,7 +311,7 @@ fn peer_of(storage: &libc::sockaddr_storage) -> (IpAddr, u16) {
 }
 
 impl Observer {
-    fn new(listeners: Vec<Bound>, log: Log, capacity: usize, timeout: Duration, host: String, heartbeat: Duration) -> io::Result<Self> {
+    fn new(listeners: Vec<Bound>, log: Log, capacity: usize, timeout: Duration, host: String, heartbeat: Duration, identity: Identity) -> io::Result<Self> {
         // SAFETY: plain syscall, result checked below.
         let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epoll < 0 {
@@ -270,7 +323,12 @@ impl Observer {
             listeners,
             sessions: vec![FREE; capacity],
             free: (0..capacity as u32).rev().collect(),
+            states: (0..capacity).map(|_| State::default()).collect(),
             deadlines: VecDeque::with_capacity(capacity * 2),
+            quiet: VecDeque::with_capacity(capacity * 2),
+            paused: BinaryHeap::new(),
+            identity,
+            exchanges: Cell::new(0),
             timeout,
             log,
             scratch: Box::new([0; SCRATCH]),
@@ -303,7 +361,7 @@ impl Observer {
         if session.fd < 0 {
             return;
         }
-        if !session.recorded {
+        if session.recorded == Recorded::No {
             let peer = self.peer(slot);
             self.log.record(self.stamp, &peer, Kind::Silent, &[]);
         }
@@ -312,6 +370,7 @@ impl Observer {
         let session = &mut self.sessions[slot as usize];
         session.fd = -1;
         session.generation = session.generation.wrapping_add(1);
+        self.states[slot as usize] = State::default();
         self.free.push(slot);
     }
 
@@ -332,32 +391,103 @@ impl Observer {
         let peer = self.peer(slot);
         let data = &self.scratch[..n as usize];
         let session = &mut self.sessions[slot as usize];
-        if !session.recorded {
-            // Only the first message is journaled as such; later ones may be passwords.
-            self.log.record(self.stamp, &peer, classify(data), data);
-            session.recorded = true;
-        }
+        let state = &mut self.states[slot as usize];
         let persona = self.listeners[session.listener as usize].persona;
-        let context = Context { host: &self.host, peer: peer.address, unix_seconds: self.stamp, nonce: std::hash::BuildHasher::hash_one(&self.keys, (self.accepted, slot, session.step)) };
+        let web = matches!(persona, Persona::Http | Persona::WebLogin | Persona::Raw);
+        if session.recorded != Recorded::Yes || web && persona::is_http(data) {
+            // Only a connection's first message is journaled, since later ones may be
+            // passwords; but web clients send several requests over one connection.
+            self.log.record(self.stamp, &peer, classify(data), data);
+            session.recorded = Recorded::Yes;
+        }
+        if let Some(who) = persona::identity(persona, data) {
+            state.logins.push(who);
+        }
+        let nonce = std::hash::BuildHasher::hash_one(&self.keys, (self.accepted, slot, session.step));
+        let context = Context {
+            host: &self.host, peer: peer.address, unix_seconds: self.stamp, nonce, connection: self.accepted as u32,
+            seed: &self.identity.seed, host_key: &self.identity.host_key, exchanges: &self.exchanges,
+        };
         self.answer.clear();
-        if self.log.capture != Capture::None {
-            if let Some(who) = persona::identity(persona, session.stage, data) {
+        let next = persona::reply(persona, state, data, &context, &mut self.answer);
+        for who in state.logins.drain(..) {
+            if self.log.capture != Capture::None {
                 self.log.write(self.stamp, &peer, "login", data.len(), (who.as_bytes(), 400), b"");
             }
         }
-        let next = persona::reply(persona, session.stage, data, &context, &mut self.answer);
         session.step += 1;
-        session.stage += u8::from(next == Next::Continue);
         if !send_all(session.fd, &self.answer) || next == Next::Close || session.step >= MAX_STEPS {
             return Step::Close;
         }
+        if matches!(next, Next::Later | Next::LaterClose) {
+            // Around the two to three seconds PAM takes, and never quite the same.
+            let when = Instant::now() + Duration::from_millis(1900 + nonce % 1200);
+            self.paused.push(Reverse((when, slot, session.generation, next == Next::LaterClose)));
+            // Stop listening meanwhile. If the socket is not registered yet, accept_burst does this.
+            let (fd, data) = (session.fd, token(slot, session.generation));
+            let _ = self.control(libc::EPOLL_CTL_MOD, fd, 0, data);
+        }
+        self.touch(slot);
         Step::Keep
     }
 
+    /// Start the inactivity clock again.
+    fn touch(&mut self, slot: u32) {
+        let deadline = Instant::now() + self.timeout;
+        let session = &mut self.sessions[slot as usize];
+        session.deadline = Some(deadline);
+        self.deadlines.push_back((slot, session.generation, deadline));
+    }
+
+    fn current(sessions: &[Session], slot: u32, generation: u32) -> bool {
+        sessions[slot as usize].fd >= 0 && sessions[slot as usize].generation == generation
+    }
+
+    /// Send the answers whose pause is over.
+    fn resume(&mut self, now: Instant) {
+        while let Some(&Reverse((when, slot, generation, close))) = self.paused.peek() {
+            if when > now {
+                break;
+            }
+            self.paused.pop();
+            if !Self::current(&self.sessions, slot, generation) {
+                continue;
+            }
+            let fd = self.sessions[slot as usize].fd;
+            let answer = std::mem::take(&mut self.states[slot as usize].later);
+            let listening = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+            if !send_all(fd, &answer) || close || self.control(libc::EPOLL_CTL_MOD, fd, listening, token(slot, generation)).is_err() {
+                self.finish(slot);
+            } else {
+                self.touch(slot);
+            }
+        }
+    }
+
+    /// Journal the connections that have been silent for a while.
+    fn note_quiet(&mut self, now: Instant) {
+        while let Some(&(slot, generation, when)) = self.quiet.front() {
+            let waiting = Self::current(&self.sessions, slot, generation) && self.sessions[slot as usize].recorded == Recorded::No;
+            if waiting && when > now {
+                break;
+            }
+            self.quiet.pop_front();
+            if waiting {
+                let peer = self.peer(slot);
+                self.log.record(self.stamp, &peer, Kind::Silent, &[]);
+                self.sessions[slot as usize].recorded = Recorded::AsSilent;
+            }
+        }
+        if self.quiet.len() >= self.sessions.len() * 2 {
+            let sessions = &self.sessions;
+            self.quiet.retain(|&(slot, generation, _)| Self::current(sessions, slot, generation) && sessions[slot as usize].recorded == Recorded::No);
+        }
+    }
+
     fn evict_oldest(&mut self) {
-        while let Some((slot, generation, _)) = self.deadlines.pop_front() {
+        while let Some((slot, generation, deadline)) = self.deadlines.pop_front() {
             let session = self.sessions[slot as usize];
-            if session.fd >= 0 && session.generation == generation {
+            if session.fd >= 0 && session.generation == generation && session.deadline == Some(deadline) {
                 self.finish(slot);
                 return;
             }
@@ -367,7 +497,7 @@ impl Observer {
     fn expire(&mut self, now: Instant) {
         while let Some(&(slot, generation, deadline)) = self.deadlines.front() {
             let session = self.sessions[slot as usize];
-            let live = session.fd >= 0 && session.generation == generation;
+            let live = session.fd >= 0 && session.generation == generation && session.deadline == Some(deadline);
             if live && deadline > now {
                 break;
             }
@@ -380,9 +510,9 @@ impl Observer {
         // sustained fast traffic they would pile up behind one slow session.
         if self.deadlines.len() >= self.sessions.len() * 2 {
             let sessions = &self.sessions;
-            self.deadlines.retain(|&(slot, generation, _)| {
+            self.deadlines.retain(|&(slot, generation, deadline)| {
                 let session = sessions[slot as usize];
-                session.fd >= 0 && session.generation == generation
+                session.fd >= 0 && session.generation == generation && session.deadline == Some(deadline)
             });
         }
     }
@@ -417,9 +547,13 @@ impl Observer {
             };
             let generation = self.sessions[slot as usize].generation;
             let (address, port) = peer_of(&storage);
-            self.sessions[slot as usize] = Session { fd, generation, step: 0, stage: 0, recorded: false, listener: index as u16, port, address };
+            self.sessions[slot as usize] = Session { fd, generation, step: 0, recorded: Recorded::No, deadline: None, listener: index as u16, port, address };
             self.accepted = self.accepted.wrapping_add(1);
-            let context = Context { host: &self.host, peer: address, unix_seconds: self.stamp, nonce: std::hash::BuildHasher::hash_one(&self.keys, self.accepted) };
+            let nonce = std::hash::BuildHasher::hash_one(&self.keys, self.accepted);
+            let context = Context {
+                host: &self.host, peer: address, unix_seconds: self.stamp, nonce, connection: self.accepted as u32,
+                seed: &self.identity.seed, host_key: &self.identity.host_key, exchanges: &self.exchanges,
+            };
             self.answer.clear();
             persona::greet(persona, &context, &mut self.answer);
             if !send_all(fd, &self.answer) {
@@ -431,12 +565,16 @@ impl Observer {
                 self.finish(slot);
                 continue;
             }
-            let interest = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+            // An answer already waiting for its pause? Then listen only afterwards.
+            let interest = if self.states[slot as usize].later.is_empty() { (libc::EPOLLIN | libc::EPOLLRDHUP) as u32 } else { 0 };
             if self.control(libc::EPOLL_CTL_ADD, fd, interest, token(slot, generation)).is_err() {
                 self.finish(slot);
                 continue;
             }
-            self.deadlines.push_back((slot, generation, Instant::now() + self.timeout));
+            if self.sessions[slot as usize].recorded == Recorded::No {
+                self.touch(slot);
+                self.quiet.push_back((slot, generation, Instant::now() + QUIET));
+            }
         }
     }
 
@@ -457,7 +595,7 @@ impl Observer {
                     forwarder.send(&Fields { stamp: unix_seconds(), source: nobody, source_port: 0, local_port: 0, kind: "heartbeat", bytes: 0, detail: detail.as_bytes(), user_agent: b"-" });
                 }
             }
-            let wake = self.deadlines.front().map(|d| d.2).into_iter().chain(self.heartbeat.map(|h| h.1)).min();
+            let wake = [self.deadlines.front().map(|d| d.2), self.quiet.front().map(|d| d.2), self.paused.peek().map(|p| p.0 .0), self.heartbeat.map(|h| h.1)].into_iter().flatten().min();
             let timeout = match wake {
                 Some(deadline) => deadline.saturating_duration_since(Instant::now()).as_millis().min(3_600_000) as i32 + 1,
                 None => -1,
@@ -471,7 +609,11 @@ impl Observer {
                 }
                 return Err(error);
             }
-            self.stamp = unix_seconds();
+            let second = unix_seconds();
+            if second != self.stamp {
+                self.exchanges.set(0);
+            }
+            self.stamp = second;
             pending.clear();
             for event in &events[..ready as usize] {
                 let (data, flags) = (event.u64, event.events);
@@ -494,7 +636,10 @@ impl Observer {
                     self.finish(slot);
                 }
             }
-            self.expire(Instant::now());
+            let now = Instant::now();
+            self.resume(now);
+            self.note_quiet(now);
+            self.expire(now);
             // Accept last so slots freed above are reused within the same iteration.
             for &index in &pending {
                 self.accept_burst(index);
@@ -595,6 +740,7 @@ fn serve(config: Config) -> Result<(), String> {
         };
         format!("cannot open journal {}: {e}{hint}", config.journal.display())
     })?;
+    let identity = Identity::load(&config.journal);
     // Reserve descriptors for stdio, listeners, epoll, the journal and its rotation.
     let capacity = config.max_sessions.min(descriptor_limit().saturating_sub(16 + listeners.len())).max(16);
     for listen in &config.listen {
@@ -622,7 +768,7 @@ fn serve(config: Config) -> Result<(), String> {
         last_complaint: 0,
         last_forward_complaint: 0,
     };
-    let mut observer = Observer::new(listeners, log, capacity, config.timeout, host, config.heartbeat).map_err(|e| e.to_string())?;
+    let mut observer = Observer::new(listeners, log, capacity, config.timeout, host, config.heartbeat, identity).map_err(|e| e.to_string())?;
     observer.run().map_err(|e| e.to_string())
 }
 
