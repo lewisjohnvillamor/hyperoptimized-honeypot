@@ -7,6 +7,8 @@ if [ "$1" = configure ]; then
         install -d -m 0755 /etc/sentinelpot
         (umask 077; : > /etc/sentinelpot/forward.key)
     fi
+    # Likewise the key for reporting to a console, which most installations do not use.
+    [ -e /etc/sentinelpot/hub.key ] || (umask 077; : > /etc/sentinelpot/hub.key)
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true
         # On upgrade, restart the service if it is running, so it uses the new version.

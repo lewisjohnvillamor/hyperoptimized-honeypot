@@ -9,6 +9,7 @@ Wants=network-online.target
 # root-only on disk; the service gets private copies as systemd credentials.
 LoadCredential=alert.conf:/etc/sentinelpot/alert.conf
 LoadCredential=forward.key:/etc/sentinelpot/forward.key
+LoadCredential=hub.key:/etc/sentinelpot/hub.key
 ExecStart=/usr/local/sbin/sentinelpot-alert --config %d/alert.conf
 Restart=always
 RestartSec=5

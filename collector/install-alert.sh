@@ -31,8 +31,8 @@ install -m 0755 sentinelpot-alert "$BIN"
 install -m 0755 sentinelpot-decoy "$(dirname "$BIN")/sentinelpot-decoy"
 install -m 0644 sentinelpot-alert.service "$UNIT"
 if [ -e "$ETC/alert.conf" ]; then echo "Keeping existing $ETC/alert.conf"; else install -m 0600 alert.conf "$ETC/alert.conf"; fi
-# The unit always loads this file; it stays empty until you paste a sensor's secret into it.
-if [ ! -e "$ETC/forward.key" ]; then (umask 077; : > "$ETC/forward.key"); fi
+# The unit always loads these files; they stay empty until you paste a secret into them.
+for key in forward.key hub.key; do if [ ! -e "$ETC/$key" ]; then (umask 077; : > "$ETC/$key"); fi; done
 if have_systemd; then systemctl daemon-reload; fi
 
 cat <<TEXT

@@ -201,6 +201,61 @@ def test_forged_values_cannot_crash_a_collector(tmp):
                 assert (parsed[0]["detail"] + parsed[0]["user_agent"]).isascii()
 
 
+def test_reports_to_a_hub(tmp):
+    got, statuses = [], []
+
+    class Hub(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append((self.path, self.headers["Authorization"], json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(statuses.pop(0) if statuses else 200)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/elsewhere")
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    key = "sp_" + "k" * 43
+    (pathlib.Path(tmp) / "hub.key").write_text(key + "\n")
+    settings = {"hub": f"http://127.0.0.1:{server.server_address[1]}/", "hub_key_file": f"{tmp}/hub.key", "sensor": "10.0.9.9"}
+    config = alert.Config.load(str(write_conf(tmp, webhook="http://127.0.0.1:1/dead", **settings)))
+    assert key not in config.describe()
+    a = alert.Alerter(config)
+    a.outboxes = {route: alert.Outbox(a.send, first_delay=.05, max_delay=.05) for route in a.routes()}
+    statuses[:] = [503, 302, 200]
+    a.observe(record(kind="login", detail='user="jdoe"'), "10.0.9.9", int(time.time()))
+    for _ in range(60):
+        if len(got) >= 3:
+            break
+        time.sleep(.05)
+    time.sleep(.2)
+    for box in a.outboxes.values():
+        box.stop()
+    assert [g[0] for g in got] == ["/api/v1/alerts"] * 3, "retried, never redirected, and not held up by the dead webhook"
+    assert got[0][1] == f"Bearer {key}" and len({g[2]["id"] for g in got}) == 1, "a retry carries the same identifier"
+    assert got[0][2]["event"] == "login" and got[0][2]["src"] == "10.20.30.40" and len(a.outboxes["webhook"].items) == 1
+    statuses[:] = [400, 401]
+    assert a.send("hub", {"sentinelpot": {"event": "test"}}) and not a.send("hub", {"sentinelpot": {"event": "test"}}), "what can never succeed is dropped"
+    a.alive("10.0.9.9", 5)
+    assert a.post_hub("status", a.status()) and got[-1][2]["sensors"] == [{"address": "10.0.9.9", "down": False, "heard": 0, "version": ""}]
+    server.shutdown()
+    for bad in ({"hub": "http://console.example.com"}, {"hub": "https://x?y"}, {"hub_key_file": f"{tmp}/none"}):
+        try:
+            alert.Config.load(str(write_conf(tmp, **{**settings, **bad})))
+            raise AssertionError(bad)
+        except alert.ConfigError:
+            pass
+
+
+def test_the_queue_of_older_versions_is_adopted(tmp):
+    a = alert.Alerter(alert.Config.load(str(write_conf(tmp, webhook="http://127.0.0.1:1/dead", command="/bin/false"))))
+    a.outboxes = {route: alert.Outbox(lambda *_: False, first_delay=9) for route in a.routes()}
+    old = pathlib.Path(tmp) / "queue.json"
+    old.write_text(json.dumps([{"at": 1, "document": {"text": "x"}, "routes": ["webhook"]}, {"at": 1, "document": {"text": "y"}, "routes": ["webhook", "command"]}]))
+    alert.adopt_old_queue(a, str(old))
+    assert {r: len(b.items) for r, b in a.outboxes.items()} == {"webhook": 2, "command": 1} and not old.exists()
+
+
 def test_silent_sensor_raises_an_alert(tmp):
     hook = Webhook()
     a = alert.Alerter(alert.Config.load(str(write_conf(tmp, webhook=hook.url, sensor=["10.0.0.1", "10.0.0.2"], max_alerts_per_hour=1))), now=1000)

@@ -176,7 +176,7 @@ Anyone with an account on the alert host can read the page.
 | A planted decoy is used | `DECOY USED` with its label, whatever the limits say; repeats from the same machine are held back for the quiet period. |
 | Someone tries to log in | A `HONEYPOT LOGIN` alert naming the account, even within the quiet period; up to five accounts per source, the rest are counted. |
 | A sensor sends nothing for 5 minutes, not even its heartbeat | `SENSOR DOWN`, and `SENSOR BACK` when it returns. Never held back by the hourly limit. |
-| The webhook or command fails | The alert is kept on disk and retried, at growing intervals, for a day. |
+| The webhook or command fails | The alert is kept on disk and retried, at growing intervals, for a day. Each has its own queue, so one failing does not hold up the other. |
 | A record that is unsigned, forged, altered, stale or repeated | Ignored and counted in the service log. |
 
 Alerts go to a `webhook`, a `command`, or both:

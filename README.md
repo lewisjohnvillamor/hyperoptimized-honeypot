@@ -389,7 +389,7 @@ The integration tests cover each persona, journal escaping, capture levels, an i
 
 Build the Debian packages locally with `scripts/package-deb.sh` (add `aarch64-unknown-linux-musl` for ARM); they land in `dist/`. `sudo tests/deb_test.sh` installs, exercises and purges them, and on a machine with systemd running also starts the services and checks their sandboxing. Run it only on a disposable machine.
 
-Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.6.0 && git push origin v0.6.0`). The release workflow tests, builds the archives and Debian packages for both architectures, installs and runs the packages under systemd, and attaches everything with checksums.
+Publishing a release: set the version in `Cargo.toml`, commit, then push a matching tag (`git tag v0.7.0 && git push origin v0.7.0`). The release workflow tests, builds the archives and Debian packages for both architectures, installs and runs the packages under systemd, and attaches everything with checksums.
 
 `cargo build --release --features uring` also builds `sentinelpot-uring`, an experimental io_uring sensor that only counts connections. It is not installed and is the only code that uses the optional `io-uring` crate.
 
