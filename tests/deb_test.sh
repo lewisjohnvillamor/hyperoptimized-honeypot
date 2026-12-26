@@ -220,6 +220,7 @@ print(re.search(r"sp_[\w-]{43}", post(page + "/sites", name="Runner").read().dec
 PY
     printf 'hub = http://127.0.0.1:8095\nhub_key_file = /etc/sentinelpot/hub.key\n' >> /etc/sentinelpot/alert.conf
     systemctl restart sentinelpot-alert
+    sleep 2
     python3 -c 'import socket; s = socket.create_connection(("127.0.0.1", 445), 3); s.sendall(b"x"); s.close()'
     sleep 3
     sentinelpot-hub --backup /var/lib/sentinelpot-hub/ci.db 2>/dev/null
