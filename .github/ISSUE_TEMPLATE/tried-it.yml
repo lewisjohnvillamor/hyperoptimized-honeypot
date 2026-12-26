@@ -1,0 +1,28 @@
+name: I tried it
+description: How did it go? Good, bad and half-finished attempts are all useful.
+labels: [feedback]
+body:
+  - type: markdown
+    attributes:
+      value: "This is public. Please leave out company names, real addresses and account names."
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where did you run it?
+      options: [Office or company network, Home network, On the internet, Only on a test machine]
+    validations: {required: true}
+  - type: input
+    id: system
+    attributes: {label: System, placeholder: "Ubuntu 24.04 VM, 1 GB"}
+  - type: textarea
+    id: went
+    attributes: {label: "What happened?", description: "Where did you get stuck? Did an alert arrive? Did it catch anything?"}
+    validations: {required: true}
+  - type: dropdown
+    id: keep
+    attributes:
+      label: Will you keep it running?
+      options: ["Yes", "No", Not sure]
+  - type: textarea
+    id: missing
+    attributes: {label: "What would have to change for you to rely on it?"}

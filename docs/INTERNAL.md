@@ -13,6 +13,8 @@ Put a sensor on an address inside your network that no person and no system has 
 
 Both parts are small. The sensor is a 560 KB binary using about 3 MB of memory; the alert tool is one Python file with no dependencies. They can share one machine or sit on two.
 
+> **In a hurry?** With `sentinelpot` and `sentinelpot-alert` installed on one spare machine, `sudo sentinelpot-setup` does steps 2 and 3 for you: it asks what to look like and where to send alerts, and starts everything. The steps below explain each part, and are what you need for several sensors.
+
 ## 1. Choose where the sensor goes
 
 - **One per network segment you care about**: the server VLAN, the office LAN, the management network. A sensor only sees traffic that can reach it.
@@ -165,6 +167,8 @@ ssh -L 8090:127.0.0.1:8090 ALERT_HOST        # then open http://127.0.0.1:8090/
 ```
 
 Anyone with an account on the alert host can read the page.
+
+For several offices or clients on one page, with separate logins, see the [hub](../hub/README.md).
 
 ## How alerts behave
 

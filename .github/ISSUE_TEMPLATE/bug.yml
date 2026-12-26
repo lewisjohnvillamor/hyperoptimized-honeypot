@@ -1,0 +1,15 @@
+name: Something is broken
+description: It does not start, does not record, or does something it should not.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes: {label: "What happened, and what did you expect?"}
+    validations: {required: true}
+  - type: textarea
+    id: logs
+    attributes: {label: Messages, description: "journalctl -u observer -n 30 --no-pager. Please replace addresses and account names.", render: text}
+  - type: input
+    id: version
+    attributes: {label: Version and system, placeholder: "observer --version; Ubuntu 24.04; systemd 255"}
+    validations: {required: true}

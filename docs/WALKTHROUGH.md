@@ -188,7 +188,7 @@ The other settings have sensible defaults. The two most worth a decision now:
 | `capture` | `summary` (default) keeps the HTTP request line, User-Agent and SSH client string. `none` keeps addresses and ports only. `prefix` also keeps the first 64 bytes of anything else, which on the telnet port means the usernames and passwords bots type. |
 | `journal_max_bytes` | `8M` (default) holds roughly 70,000 to 100,000 records per file, two files. Raise it if you want longer history. |
 
-To send a copy of every record to another machine as it happens, add `forward = COLLECTOR_IP:514`. This is strongly recommended for a public sensor; see [Forward records](../README.md#forward-records) for the format and its limits, and [Acting on detections](../README.md#acting-on-detections) for what to do with the data.
+To send a copy of every record to another machine as it happens, add `forward = COLLECTOR_IP:514`. This is strongly recommended for a public sensor; see [Forward records](REFERENCE.md#forward-records) for the format and its limits, and [Acting on detections](REFERENCE.md#acting-on-detections) for what to do with the data.
 
 Validate before applying. This prints the effective settings, or the line number of any mistake:
 
@@ -381,4 +381,4 @@ Use your provider's web or serial console to log in, then either restore port 22
 
 ### Run it without systemd
 
-See [Without systemd](../README.md#without-systemd) in the README.
+See [Without systemd](REFERENCE.md#without-systemd) in the reference.

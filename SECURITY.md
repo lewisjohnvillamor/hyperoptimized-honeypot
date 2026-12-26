@@ -16,6 +16,7 @@ You should get a first reply within a week. Please allow a reasonable time for a
 - Anything that lets network input crash the observer, exhaust its memory or descriptors beyond the configured bounds, or stop it recording.
 - Escapes from the journal's field escaping: a record that can contain a tab, newline or control character, or forge another record.
 - Ways to make `sentinelpot-blocklist` or `sentinelpot-alert` act on records that were not produced by a configured sensor, or to block an allowlisted or non-public address.
+- In the hub: seeing or changing anything of another client, signing in without the right, or a site key doing more than reporting for its own site.
 - Weaknesses in the forwarded-record signature (`src/lib.rs`, `collector/`).
 - Privilege, sandbox or file-permission mistakes in the binaries, installers or systemd units.
 

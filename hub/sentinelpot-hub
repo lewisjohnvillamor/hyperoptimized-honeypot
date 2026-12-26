@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 sentinelpot contributors
+"""sentinelpot-hub - one console for the honeypot sensors of many clients.
+
+Every site runs sentinelpot-alert, which reports here over HTTPS. A provider
+sees all clients; a client's own people see only theirs. Standard library only:
+Python 3.8 or later and its bundled SQLite.
+
+    sentinelpot-hub --config FILE                  serve
+    sentinelpot-hub --config FILE --check          validate and print the configuration
+    sentinelpot-hub --config FILE --add-provider EMAIL
+                                                   create a provider account, or reset its
+                                                   password, and print the link to set one
+    sentinelpot-hub --config FILE --backup FILE    copy the database, safely while serving
+
+It speaks plain HTTP on loopback and must sit behind a web server that adds
+HTTPS, such as Caddy or nginx.
+"""
+import argparse
+import base64
+import contextlib
+import datetime
+import hashlib
+import hmac
+import html
+import http.server
+import ipaddress
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import sqlite3
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+VERSION = "0.1.0"
+SOURCE = "https://github.com/lewisjohnvillamor/hyperoptimized-honeypot"    # changed the hub? Point this at your version
+EVENTS = ("hit", "login", "decoy", "summary", "withheld", "sensor_down", "sensor_up", "test")
+SITE_EVENTS = ("site_down", "site_up")
+DAY = 86400
+SESSION = 12 * 3600          # a sign-in lasts this long
+INVITE = 3 * DAY             # a link to set a password lasts this long
+MAX_BODY = 64 * 1024
+MAX_THREADS = 64
+PAGE = 50
+ALERTS_PER_HOUR = 1000       # accepted from one site; its own tool stays far below this
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS clients (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE COLLATE NOCASE, client_id INTEGER REFERENCES clients(id) ON DELETE CASCADE,
+  password TEXT, totp TEXT, totp_used INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, form TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS invites (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sites (id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE, name TEXT NOT NULL,
+  key TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL DEFAULT 0, version TEXT NOT NULL DEFAULT '', down INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, UNIQUE (client_id, name));
+CREATE TABLE IF NOT EXISTS sensors (site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE, address TEXT NOT NULL, down INTEGER NOT NULL, heard INTEGER NOT NULL,
+  version TEXT NOT NULL, PRIMARY KEY (site_id, address));
+CREATE TABLE IF NOT EXISTS alerts (id INTEGER PRIMARY KEY, site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE, uid TEXT NOT NULL, at INTEGER NOT NULL,
+  received INTEGER NOT NULL, event TEXT NOT NULL, src TEXT NOT NULL, sensor TEXT NOT NULL, port INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, agent TEXT NOT NULL,
+  decoy TEXT NOT NULL, count INTEGER NOT NULL, handled INTEGER, handled_by TEXT, note TEXT NOT NULL DEFAULT '', UNIQUE (site_id, uid));
+CREATE INDEX IF NOT EXISTS alerts_by_site ON alerts (site_id, at);
+CREATE INDEX IF NOT EXISTS alerts_open ON alerts (handled, at);
+CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, client_id INTEGER, who TEXT NOT NULL, what TEXT NOT NULL);
+"""
+
+
+class ConfigError(Exception):
+    pass
+
+
+class Refused(Exception):
+    """Ends a request with a status and a message for the person."""
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+# ---- configuration --------------------------------------------------------------
+
+class Config:
+    def __init__(self):
+        self.listen = ("127.0.0.1", 8095)
+        self.url = None
+        self.database = "/var/lib/sentinelpot-hub/hub.db"
+        self.name = "sentinelpot"
+        self.webhook = None
+        self.site_timeout = 5 * 60
+        self.retention = 365
+
+    @staticmethod
+    def _number(value, low, high):
+        if not value.isascii() or not value.isdigit() or not low <= int(value) <= high:
+            raise ConfigError(f"expected a whole number from {low} to {high}")
+        return int(value)
+
+    def set(self, key, value):
+        if key == "listen":
+            host, _, port = value.rpartition(":")
+            try:
+                address = ipaddress.ip_address(host.strip("[]"))
+            except ValueError:
+                raise ConfigError(f"`{value}` is not IP:PORT")
+            if not address.is_loopback:
+                raise ConfigError("only a loopback address is allowed: put a web server with HTTPS in front")
+            self.listen = (str(address), self._number(port, 1, 65535))
+        elif key == "url":
+            parts = urllib.parse.urlsplit(value.rstrip("/"))
+            local = parts.hostname in ("127.0.0.1", "::1", "localhost")
+            if parts.scheme != "https" and not (parts.scheme == "http" and local) or not parts.hostname or parts.path or parts.query:
+                raise ConfigError("expected the console's public address, such as https://console.example.com")
+            self.url = f"{parts.scheme}://{parts.netloc}"
+        elif key == "webhook":
+            if not value.startswith("https://") and not re.match(r"http://(127\.0\.0\.1|localhost)[:/]", value):
+                raise ConfigError("expected an https:// address")
+            self.webhook = value
+        elif key == "database" and value.startswith("/"):
+            self.database = value
+        elif key == "name" and value:
+            self.name = value[:40]
+        elif key == "site_timeout_minutes":
+            self.site_timeout = 60 * self._number(value, 2, 1440)
+        elif key == "retention_days":
+            self.retention = self._number(value, 1, 3650)
+        else:
+            raise ConfigError("expected an absolute path" if key == "database" else "empty value" if key == "name" else "unknown setting")
+
+    @classmethod
+    def load(cls, path):
+        config = cls()
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            raise ConfigError(f"{path}: {e.strerror}")
+        for number, raw in enumerate(lines, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.split(" #", 1)[0].partition("=")
+            try:
+                if not sep:
+                    raise ConfigError("expected `key = value`")
+                config.set(key.strip(), value.strip())
+            except ConfigError as e:
+                raise ConfigError(f"{path}: line {number}: {key.strip()}: {e}")
+        if not config.url:
+            raise ConfigError(f"{path}: `url` is required")
+        return config
+
+    def describe(self):
+        host, port = self.listen
+        shown = "set" if self.webhook else "not set: nobody is told when a whole site goes silent"
+        return (f"url = {self.url}\nname = {self.name}\nlisten = {'[' + host + ']' if ':' in host else host}:{port}\ndatabase = {self.database}\n"
+                f"webhook = {shown}\nsite_timeout_minutes = {self.site_timeout // 60}\nretention_days = {self.retention}")
+
+
+# ---- secrets ----------------------------------------------------------------------
+
+SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1, "maxmem": 64 * 1024 * 1024}
+HASHING = threading.BoundedSemaphore(4)     # each needs 32 MB, so only a few at once
+
+
+def digest(token):
+    """Tokens are long and random, so a plain hash is enough to keep them out of the database."""
+    return hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
+
+
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    with HASHING:
+        return salt.hex() + ":" + hashlib.scrypt(password.encode("utf-8", "replace"), salt=salt, dklen=32, **SCRYPT).hex()
+
+
+NOBODY = hash_password(secrets.token_hex(16))    # compared against when there is no such account, so timing does not tell
+
+
+def check_password(password, stored):
+    known = stored or NOBODY
+    good = hmac.compare_digest(hash_password(password, bytes.fromhex(known.split(":")[0])), known)
+    return good and bool(stored)
+
+
+def totp(secret, step):
+    mac = hmac.new(base64.b32decode(secret), struct.pack(">Q", step), hashlib.sha1).digest()
+    at = mac[-1] & 15
+    return f"{(struct.unpack('>I', mac[at:at + 4])[0] & 0x7fffffff) % 1000000:06d}"
+
+
+def check_totp(secret, code, used, now):
+    """The time step the code belongs to, or None. A step works once."""
+    code = re.sub(r"\s", "", code)
+    for step in range(now // 30 - 1, now // 30 + 2):
+        if step > used and hmac.compare_digest(totp(secret, step).encode(), code.encode("utf-8", "replace")):
+            return step
+    return None
+
+
+class Throttle:
+    """Counts failures per key within a quarter of an hour."""
+    WINDOW = 900
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.failures = {}
+
+    def blocked(self, limits, now):
+        with self.lock:
+            return any(sum(t > now - self.WINDOW for t in self.failures.get(key, ())) >= limit for key, limit in limits.items())
+
+    def fail(self, keys, now):
+        with self.lock:
+            if len(self.failures) > 20000:
+                self.failures = {k: t for k, t in self.failures.items() if t[-1] > now - self.WINDOW}
+            for key in keys:
+                self.failures[key] = [t for t in self.failures.get(key, []) if t > now - self.WINDOW][-200:] + [now]
+
+    def clear(self, key):
+        with self.lock:
+            self.failures.pop(key, None)
+
+
+# ---- storage ----------------------------------------------------------------------
+
+@contextlib.contextmanager
+def database(config):
+    """One connection per request; everything in the block is one transaction."""
+    db = sqlite3.connect(config.database, timeout=10, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("BEGIN IMMEDIATE")
+        yield db
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    finally:
+        db.close()
+
+
+def prepare(config):
+    os.makedirs(os.path.dirname(config.database), mode=0o700, exist_ok=True)
+    os.close(os.open(config.database, os.O_CREAT | os.O_RDWR, 0o600))
+    db = sqlite3.connect(config.database)
+    db.execute("PRAGMA journal_mode = WAL")
+    db.executescript(SCHEMA)
+    db.close()
+
+
+def invite(db, user_id, now):
+    token = secrets.token_urlsafe(32)
+    db.execute("DELETE FROM invites WHERE user_id = ? OR expires < ?", (user_id, now))
+    db.execute("INSERT INTO invites VALUES (?, ?, ?)", (digest(token), user_id, now + INVITE))
+    return token
+
+
+def note(db, user, what, client_id=None):
+    db.execute("INSERT INTO audit (at, client_id, who, what) VALUES (?, ?, ?, ?)", (int(time.time()), client_id, user if isinstance(user, str) else user["email"], what))
+
+
+# ---- what sites send ----------------------------------------------------------------
+
+def text(value, limit):
+    return re.sub(r"[^ -~]", "?", str(value if value is not None else ""))[:limit]
+
+
+def whole(value, low=0, high=2 ** 40):
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise Refused(400, "bad number")
+    return value
+
+
+def take_status(db, site, body, now):
+    sensors = body.get("sensors")
+    if not isinstance(sensors, list) or len(sensors) > 500 or not all(isinstance(s, dict) for s in sensors):
+        raise Refused(400, "bad sensors")
+    if site["down"]:
+        site_event(db, site, "site_up", now)
+    db.execute("UPDATE sites SET seen = ?, down = 0, version = ? WHERE id = ?", (now, text(body.get("version"), 20), site["id"]))
+    db.execute("DELETE FROM sensors WHERE site_id = ?", (site["id"],))
+    for s in sensors:
+        db.execute("INSERT OR REPLACE INTO sensors VALUES (?, ?, ?, ?, ?)", (site["id"], text(s.get("address"), 64), int(s.get("down") is True), whole(s.get("heard", 0)), text(s.get("version"), 20)))
+
+
+def take_alert(db, site, body, now):
+    uid, event = body.get("id"), body.get("event")
+    if not isinstance(uid, str) or not re.fullmatch(r"[0-9a-f]{16,64}", uid) or event not in EVENTS:
+        raise Refused(400, "bad alert")
+    if db.execute("SELECT COUNT(*) FROM alerts WHERE site_id = ? AND received > ?", (site["id"], now - 3600)).fetchone()[0] >= ALERTS_PER_HOUR:
+        raise Refused(429, "too many alerts")
+    # A site's clock is not trusted to date an alert in the future, or before the queue could hold it.
+    at = min(max(whole(body.get("at", now)), now - 2 * DAY), now)
+    # News that needs nobody's action arrives already handled.
+    handled = now if event in ("sensor_up", "test", "summary") else None
+    db.execute("INSERT OR IGNORE INTO alerts (site_id, uid, at, received, event, src, sensor, port, kind, detail, agent, decoy, count, handled) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (site["id"], uid, at, now, event, text(body.get("src"), 64), text(body.get("sensor"), 64), whole(body.get("dst_port", 0), 0, 65535), text(body.get("kind"), 20),
+                text(body.get("detail"), 1000), text(body.get("user_agent"), 500), text(body.get("decoy"), 64), whole(body.get("more", body.get("count", 0))), handled))
+
+
+def site_event(db, site, event, now):
+    db.execute("INSERT INTO alerts (site_id, uid, at, received, event, src, sensor, port, kind, detail, agent, decoy, count, handled) VALUES (?,?,?,?,?,'','',0,'','','','',0,?)",
+               (site["id"], secrets.token_hex(16), now, now, event, now if event == "site_up" else None))
+    client = db.execute("SELECT name FROM clients WHERE id = ?", (site["client_id"],)).fetchone()["name"]
+    words = "is reporting again." if event == "site_up" else "has stopped reporting. Until it is back, nothing at that site is being watched."
+    db.execute("INSERT INTO notices (at, text) VALUES (?, ?)", (now, f"{'SITE BACK' if event == 'site_up' else 'SITE DOWN'}: {client}, {site['name']} {words}"))
+
+
+def upkeep(config, now):
+    """Notice silent sites, send notices, forget what is old."""
+    with database(config) as db:
+        for site in db.execute("SELECT * FROM sites WHERE down = 0 AND seen > 0 AND seen < ?", (now - config.site_timeout,)).fetchall():
+            db.execute("UPDATE sites SET down = 1 WHERE id = ?", (site["id"],))
+            site_event(db, site, "site_down", now)
+        db.execute("DELETE FROM alerts WHERE at < ?", (now - config.retention * DAY,))
+        db.execute("DELETE FROM audit WHERE at < ?", (now - config.retention * DAY,))
+        db.execute("DELETE FROM sessions WHERE expires < ?", (now,))
+        db.execute("DELETE FROM invites WHERE expires < ?", (now,))
+        db.execute("DELETE FROM notices WHERE at < ?", (now - DAY,))
+        notices = db.execute("SELECT * FROM notices ORDER BY id LIMIT 20").fetchall()
+    for notice in notices:
+        if config.webhook:
+            message = notice["text"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("@", "@\u200b")
+            request = urllib.request.Request(config.webhook, data=json.dumps({"text": message}).encode(), headers={"Content-Type": "application/json", "User-Agent": "sentinelpot-hub"})
+            try:
+                urllib.request.urlopen(request, timeout=10).close()
+            except Exception as e:  # the address is a secret: never log it
+                log(f"webhook delivery failed: {getattr(e, 'reason', None) or type(e).__name__}; will retry")
+                return
+        with database(config) as db:
+            db.execute("DELETE FROM notices WHERE id = ?", (notice["id"],))
+
+
+# ---- pages -------------------------------------------------------------------------
+
+STYLE = """
+:root{color-scheme:light dark;--bg:light-dark(#fbfaf7,#16181b);--panel:light-dark(#fff,#1e2125);--ink:light-dark(#1d2126,#e9e7e2);--soft:light-dark(#5d6570,#a3a8b0);--line:light-dark(#dedbd3,#34383e);--accent:light-dark(#0b5c6b,#6cc5d4);--on:light-dark(#fff,#0e1a1d);--bad:light-dark(#a32a18,#ff9582);--badbg:light-dark(#fbeae6,#3a211d);--good:light-dark(#2a6b3f,#86cf9b)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}a{color:var(--accent)}
+header{border-bottom:1px solid var(--line);background:var(--panel)}header>div,main{max-width:1080px;margin:0 auto;padding:0 20px}header>div{display:flex;flex-wrap:wrap;gap:4px 22px;align-items:center;min-height:56px}
+header b{margin-right:10px}nav{display:flex;flex-wrap:wrap;gap:0 18px;flex:1}nav a{color:var(--soft);text-decoration:none;padding:16px 0 13px;border-bottom:3px solid transparent}nav a:hover{color:var(--ink)}nav a.on{color:var(--ink);border-color:var(--accent)}
+main{padding-top:28px;padding-bottom:60px}h1{font-size:25px;line-height:1.25;margin:0 0 6px}h2{font-size:18px;margin:36px 0 10px}p{margin:0 0 12px;max-width:68ch}.soft,small{color:var(--soft)}.lead{font-size:17px;color:var(--soft);margin-bottom:22px}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line)}th{font-weight:500;font-size:14px;color:var(--soft)}th,td{text-align:left;vertical-align:top;padding:11px 14px;border-bottom:1px solid var(--line)}tr:last-child td{border-bottom:0}table+*,.scroll+*,form.box+h2{margin-top:16px}table+h2,.scroll+h2,form.box+h2{margin-top:36px}td .row{margin:0}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}td.t{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--soft)}
+.bad{color:var(--bad);font-weight:600}.good{color:var(--good)}td small{display:block}.wrap{overflow-wrap:anywhere}
+form.box,.box{background:var(--panel);border:1px solid var(--line);padding:18px 20px;max-width:520px;margin:0 0 16px}label{display:block;margin:0 0 14px;font-weight:500}label small{font-weight:400;display:block}
+input,select,textarea{font:inherit;color:inherit;background:var(--bg);border:1px solid light-dark(#8d939b,#6d737c);border-radius:4px;padding:8px 10px;width:100%;margin-top:4px}textarea{min-height:84px}
+button,.button{font:inherit;font-weight:600;border:1px solid var(--accent);background:var(--accent);color:var(--on);border-radius:4px;padding:8px 16px;cursor:pointer;text-decoration:none;display:inline-block}button.plain{background:none;color:var(--accent)}button.danger{background:none;border-color:var(--bad);color:var(--bad)}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}.row{display:flex;flex-wrap:wrap;gap:12px;align-items:end;margin-bottom:16px}.row label{margin:0;min-width:180px}.row form{margin:0}header form{margin:0}header button{border:0;background:none;color:var(--soft);font-weight:400;padding:8px 0}
+.said{border-left:4px solid var(--accent);background:var(--panel);padding:12px 16px;margin:0 0 20px}.said.no{border-color:var(--bad);background:var(--badbg)}pre{background:var(--panel);border:1px solid var(--line);padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:8px 24px;margin:0 0 24px}dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}ol{padding-left:22px;max-width:68ch}li{margin-bottom:6px}.scroll{overflow-x:auto}
+@media(max-width:640px){header>div{padding-top:10px;gap:0 18px}header b{flex:1}nav{order:3;flex-basis:100%;gap:0 20px}nav a{padding:10px 0 9px}table.stack thead{display:none}table.stack tr{display:block;border-bottom:1px solid var(--line);padding:10px 0}table.stack td{display:block;border:0;padding:2px 14px}table.stack td.n{text-align:left}table.stack td[data-l]:not(:empty)::before{content:attr(data-l) " ";color:var(--soft)}dl{grid-template-columns:1fr;gap:0}dd{margin-bottom:10px}}
+footer{max-width:1080px;margin:0 auto;padding:0 20px 28px;font-size:14px;color:var(--soft)}footer a{color:inherit}
+@media print{header,footer,.noprint{display:none}body{background:#fff;color:#000}main{padding:0}}
+"""
+E = html.escape
+
+
+def stamp(seconds):
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(seconds)) + " UTC"
+
+
+def ago(seconds, now):
+    past = max(0, now - seconds)
+    for size, unit in ((DAY, "day"), (3600, "hour"), (60, "minute")):
+        if past >= size:
+            return f"{past // size} {unit}{'s' if past // size > 1 else ''} ago"
+    return "just now"
+
+
+def plural(n, one, many=None):
+    return f"{n} {one if n == 1 else many or one + 's'}"
+
+
+def headline(a):
+    """What happened, in words a person can act on."""
+    src = a["src"] or "A machine"
+    account = re.match(r'user="([^"]*)"', a["detail"])
+    who = f" as {account.group(1)}" if account and account.group(1) else ""
+    return {
+        "decoy": f"{src} used the planted decoy {a['decoy']}",
+        "login": f"{src} tried to log in{who}",
+        "hit": f"{src} touched a sensor",
+        "summary": f"{src} made {plural(a['count'], 'more connection')}",
+        "withheld": f"{plural(a['count'], 'alert')} held back by the site's hourly limit",
+        "sensor_down": f"Sensor {a['sensor']} stopped reporting",
+        "sensor_up": f"Sensor {a['sensor']} is reporting again",
+        "site_down": "The whole site stopped reporting",
+        "site_up": "The site is reporting again",
+        "test": "Test alert",
+    }.get(a["event"], a["event"])
+
+
+ADVICE = {
+    "decoy": ["Find the machine at the source address, and who uses it.", "Disconnect it from the network. Do not switch it off: what is in memory may matter.", "Check the place the decoy was left: someone has been reading there.", "Change passwords that were stored in the same place."],
+    "login": ["If the account exists, change its password now and look at where else it was used.", "Find the machine at the source address. Unless there is a harmless explanation, disconnect it from the network.", "Look for the same source or account in the logs of your real servers."],
+    "hit": ["Find out what the machine at the source address is, and who uses it.", "A new scanner or a misconfigured tool can cause this. If so, fix it or add the address to `ignore` in the site's alert.conf.", "If nobody can explain it, treat the machine as compromised and disconnect it."],
+    "withheld": ["Many machines or accounts were involved in a short time. Look at the sensor's own journal: `sudo observer-status /var/lib/sentinelpot/events.log`."],
+    "sensor_down": ["Check that the sensor is running: `systemctl status observer`.", "Check the network between the sensor and the alert host, and that both clocks are right."],
+    "site_down": ["Check that the alert host is running: `systemctl status sentinelpot-alert`.", "Check the site's internet connection.", "If the site key was replaced, the new one must be saved on the alert host."],
+}
+SERIOUS = ("decoy", "login", "hit", "site_down", "sensor_down", "withheld")
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version, sys_version, protocol_version = "sentinelpot-hub", "", "HTTP/1.0"   # one request per connection: an idle one would hold a thread
+    timeout = 20
+
+    # -- plumbing --------------------------------------------------------------------
+    def log_message(self, *_):
+        pass
+
+    def peer(self):
+        """The visitor's address: the last one the web server in front added."""
+        return self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()[:64] or self.client_address[0]
+
+    def reply(self, status, body, kind="text/html; charset=utf-8", headers=()):
+        data = body.encode("utf-8", "replace")
+        self.send_response(status)
+        for name, value in (("Content-Type", kind), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+                            ("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"), *headers):
+            self.send_header(name, value)
+        if self.config.url.startswith("https:"):
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def go(self, where, headers=()):
+        self.reply(303, "", headers=[("Location", where), *headers])
+
+    @property
+    def config(self):
+        return self.server.config
+
+    def page(self, title, body, status=200, refresh=False, headers=()):
+        user = getattr(self, "user", None)
+        nav = ""
+        if user:
+            links = [("/", "Overview"), ("/alerts", "Alerts")] + ([("/clients", "Clients")] if user["client_id"] is None else [("/report", "Report")]) + [("/account", "Account")]
+            here = "/" + self.path.split("?")[0].strip("/").split("/")[0]
+            nav = "<nav>" + "".join(f'<a href="{h}"{" class=on aria-current=page" if h == here else ""}>{t}</a>' for h, t in links) + f'</nav><form method="post" action="/logout">{self.token()}<button>Sign out</button></form>'
+        self.reply(status, f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{"<meta http-equiv=refresh content=60>" if refresh else ""}'
+                           f'<title>{E(title)} - {E(self.config.name)}</title><link rel="stylesheet" href="/style.css"></head><body><header><div><b>{E(self.config.name)}</b>{nav}</div></header><main>{body}</main><footer>sentinelpot hub {VERSION}. <a href="{SOURCE}">Source code</a></footer></body></html>', headers=headers)
+
+    def token(self):
+        return f'<input type="hidden" name="form" value="{E(self.user["form"])}">'
+
+    def body(self):
+        length = self.headers.get("Content-Length", "")
+        if not length.isdigit() or len(length) > 9 or int(length) > MAX_BODY or self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            raise Refused(413, "too large")
+        return self.rfile.read(int(length))
+
+    def cookie_name(self):
+        return "__Host-session" if self.config.url.startswith("https:") else "session"
+
+    def cookie(self, value, age):
+        secure = "; Secure" if self.config.url.startswith("https:") else ""
+        return ("Set-Cookie", f"{self.cookie_name()}={value}; Path=/; Max-Age={age}; HttpOnly; SameSite=Lax{secure}")
+
+    def session(self, db):
+        """The signed-in user joined with the session, or None."""
+        found = re.search(r"(?:^|;\s*)" + re.escape(self.cookie_name()) + r"=([A-Za-z0-9_-]{20,100})", self.headers.get("Cookie", ""))
+        if not found:
+            return None
+        return db.execute("SELECT users.*, sessions.form, sessions.token FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.token = ? AND sessions.expires > ?",
+                          (digest(found.group(1)), int(time.time()))).fetchone()
+
+    def do_GET(self):
+        self.handle_request("GET")
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        self.handle_request("POST")
+
+    def handle_request(self, method):
+        self.user = None
+        path, _, query = self.path.partition("?")
+        self.query = dict(urllib.parse.parse_qsl(query, max_num_fields=20)) if len(query) < 2000 else {}
+        try:
+            if path.startswith("/api/v1/") and method == "POST":
+                return self.api(path[8:])
+            if method == "GET" and path == "/style.css":
+                return self.reply(200, STYLE, "text/css")
+            if method == "GET" and path == "/healthz":
+                with database(self.config) as db:
+                    db.execute("SELECT 1 FROM clients LIMIT 1")
+                return self.reply(200, "ok\n", "text/plain")
+            fields = {}
+            if method == "POST":
+                raw = self.body()
+                # A form on another site cannot post here with the visitor's cookie.
+                if self.headers.get("Origin", self.config.url) != self.config.url:
+                    raise Refused(403, "This form was sent from another site.")
+                fields = dict(urllib.parse.parse_qsl(raw.decode("utf-8", "replace"), keep_blank_values=True, max_num_fields=30))
+            with database(self.config) as db:
+                self.user = self.session(db)
+            for pattern, verb, need, handler in ROUTES:
+                match = re.fullmatch(pattern, path)
+                if not match or verb != method:
+                    continue
+                if need != "anyone":
+                    if not self.user:
+                        return self.go("/login")
+                    if need == "provider" and self.user["client_id"] is not None:
+                        break
+                    if method == "POST" and not hmac.compare_digest(fields.get("form", "").encode("utf-8", "replace"), self.user["form"].encode()):
+                        raise Refused(403, "This page was out of date. Go back, reload it and try again.")
+                return handler(self, fields, *[int(g) if g.isdigit() else g for g in match.groups()])
+            raise Refused(404, "There is no such page, or it is not yours to see.")
+        except Refused as e:
+            if path.startswith("/api/"):
+                return self.reply(e.status, json.dumps({"error": e.message}) + "\n", "application/json")
+            self.page("Not possible", f'<h1>That did not work</h1><p>{E(e.message)}</p><p><a href="/">Back to the overview</a></p>', e.status)
+        except (BrokenPipeError, ConnectionError, TimeoutError):
+            self.close_connection = True
+        except Exception as e:
+            log(f"error in {method} {re.sub(r'[^ -~]', '?', path)[:80].split('/setup/')[0]}: {type(e).__name__}: {e}")
+            self.close_connection = True
+            with contextlib.suppress(OSError):
+                self.reply(500, "Something went wrong here. The log has the details.\n", "text/plain")
+
+    # -- sites reporting in ------------------------------------------------------------
+    def api(self, what):
+        raw = self.body()
+        found = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{32,200})", self.headers.get("Authorization", ""))
+        now, limits = int(time.time()), {("api", self.peer()): 60}
+        if self.server.throttle.blocked(limits, now):
+            raise Refused(429, "too many failures")
+        with database(self.config) as db:
+            site = db.execute("SELECT * FROM sites WHERE key = ?", (digest(found.group(1)),)).fetchone() if found else None
+            if site:
+                try:
+                    body = json.loads(raw)
+                except (ValueError, RecursionError):
+                    raise Refused(400, "not JSON")
+                handler = {"status": take_status, "alerts": take_alert}.get(what)
+                if not isinstance(body, dict) or not handler:
+                    raise Refused(400, "bad request")
+                handler(db, site, body, now)
+        if not site:
+            self.server.throttle.fail(limits, now)
+            raise Refused(401, "unknown site key")
+        self.reply(200, "{}\n", "application/json")
+
+    # -- signing in ---------------------------------------------------------------------
+    def login_page(self, fields, said="", status=200):
+        if self.user:
+            return self.go("/")
+        self.page("Sign in", f'<h1>Sign in</h1>{said}<form class="box" method="post" action="/login"><label>Email<input name="email" type="email" autocomplete="username" required autofocus value="{E(fields.get("email", "")[:200])}"></label>'
+                             '<label>Password<input name="password" type="password" autocomplete="current-password" required></label><label>Code from your app <small>Only if you turned on two-step sign-in</small><input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8"></label><button>Sign in</button></form>'
+                             '<p class="soft">No password yet, or forgot it? Ask your provider for a new link.</p>', status)
+
+    def login(self, fields):
+        now, email, password = int(time.time()), fields.get("email", "").strip()[:200], fields.get("password", "")[:200]
+        limits = {("ip", self.peer()): 20, ("pair", self.peer(), email.lower()): 6, ("email", email.lower()): 60}
+        wrong = '<div class="said no" role="alert">Email, password or code is wrong.</div>'
+        if self.server.throttle.blocked(limits, now):
+            return self.login_page(fields, '<div class="said no" role="alert">Too many failed attempts. Wait 15 minutes and try again.</div>', 429)
+        with database(self.config) as db:
+            user = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        good = check_password(password, user["password"] if user else None)
+        token = secrets.token_urlsafe(32)
+        if good:
+            with database(self.config) as db:
+                # Read again: the code must be used up in the same transaction that checks it.
+                user = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+                step = check_totp(user["totp"], fields.get("code", ""), user["totp_used"], now) if user and user["totp"] else 0
+                good = user is not None and step is not None
+                if good:
+                    if user["totp"]:
+                        db.execute("UPDATE users SET totp_used = ? WHERE id = ?", (step, user["id"]))
+                    db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", (digest(token), user["id"], secrets.token_urlsafe(24), now + SESSION))
+                    note(db, user, f"signed in from {text(self.peer(), 64)}", user["client_id"])
+        if not good:
+            self.server.throttle.fail(limits, now)
+            return self.login_page(fields, wrong, 401)
+        self.server.throttle.clear(("pair", self.peer(), email.lower()))
+        self.go("/", [self.cookie(token, SESSION)])
+
+    def logout(self, _):
+        with database(self.config) as db:
+            db.execute("DELETE FROM sessions WHERE token = ?", (self.user["token"],))
+        self.go("/login", [self.cookie("", 0)])
+
+    def invited(self, db, token):
+        user = db.execute("SELECT users.* FROM invites JOIN users ON users.id = invites.user_id WHERE invites.token = ? AND invites.expires > ?", (digest(token), int(time.time()))).fetchone()
+        if not user:
+            raise Refused(404, "This link has expired or was already used. Ask for a new one.")
+        return user
+
+    def setup_page(self, _, token, said="", status=200):
+        with database(self.config) as db:
+            user = self.invited(db, token)
+        self.page("Choose a password", f'<h1>Choose a password</h1><p class="lead">For {E(user["email"])}</p>{said}<form class="box" method="post"><input type="hidden" name="email" autocomplete="username" value="{E(user["email"])}">{NEW_PASSWORD}<button>Save and sign in</button></form>', status)
+
+    def choose_password(self, fields, token):
+        try:
+            password = new_password(fields)
+        except Refused as e:
+            return self.setup_page(fields, token, f'<div class="said no" role="alert">{E(e.message)}</div>', 400)
+        with database(self.config) as db:
+            self.invited(db, token)
+        stored, session, now = hash_password(password), secrets.token_urlsafe(32), int(time.time())
+        with database(self.config) as db:
+            user = self.invited(db, token)     # again, so that a link works once
+            db.execute("DELETE FROM invites WHERE user_id = ?", (user["id"],))
+            db.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+            db.execute("UPDATE users SET password = ? WHERE id = ?", (stored, user["id"]))
+            note(db, user, "chose a password", user["client_id"])
+            if not user["totp"]:
+                db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", (digest(session), user["id"], secrets.token_urlsafe(24), now + SESSION))
+        self.go("/login" if user["totp"] else "/", [] if user["totp"] else [self.cookie(session, SESSION)])
+
+    # -- looking --------------------------------------------------------------------------
+    def scope(self, column="sites.client_id"):
+        """The condition every query on clients' data must carry."""
+        return ("1", ()) if self.user["client_id"] is None else (f"{column} = ?", (self.user["client_id"],))
+
+    def overview(self, _):
+        now, (where, values) = int(time.time()), self.scope()
+        with database(self.config) as db:
+            sites = db.execute(f"""SELECT sites.*, clients.name AS client, (SELECT COUNT(*) FROM alerts WHERE site_id = sites.id AND handled IS NULL) AS open,
+                (SELECT COUNT(*) FROM sensors WHERE site_id = sites.id) AS sensors, (SELECT COUNT(*) FROM sensors WHERE site_id = sites.id AND down = 1) AS silent
+                FROM sites JOIN clients ON clients.id = sites.client_id WHERE {where} ORDER BY sites.down DESC, open DESC, clients.name, sites.name""", values).fetchall()
+            alerts = db.execute(f"SELECT alerts.*, sites.name AS site, clients.name AS client FROM alerts JOIN sites ON sites.id = alerts.site_id JOIN clients ON clients.id = sites.client_id WHERE {where} AND handled IS NULL ORDER BY at DESC, alerts.id DESC LIMIT 8", values).fetchall()
+        provider = self.user["client_id"] is None
+        attention = [s for s in sites if s["down"] or s["open"] or s["silent"]]
+        waiting = [s for s in sites if not s["seen"]]
+        if not sites:
+            lead = "Add your first client and site to begin." if provider else "No site has been set up for you yet."
+            return self.page("Overview", f'<h1>Nothing to watch yet</h1><p class="lead">{lead}</p>' + ('<p><a class="button" href="/clients">Add a client</a></p>' if provider else ""))
+        title = f"{plural(len(attention), 'site needs', 'sites need')} attention" if attention else "All quiet"
+        lead = f"{plural(len(sites), 'site')}" + (f", {len(waiting)} not connected yet" if waiting else "") + f". {plural(sum(s['open'] for s in sites), 'alert')} open."
+        rows = "".join(f'<tr><td><a href="/sites/{s["id"]}">{E(s["client"] + ", " + s["name"] if provider else s["name"])}</a></td><td>{site_state(s, now)}</td>'
+                       f'<td class="n" data-l="Sensors">{s["sensors"]}{" <span class=bad>(" + str(s["silent"]) + " silent)</span>" if s["silent"] else ""}</td><td class="n" data-l="Open alerts">{s["open"] or ""}</td></tr>' for s in sites)
+        self.page("Overview", f'<h1>{title}</h1><p class="lead">{lead}</p>'
+                              + (f'<h2>Open alerts</h2>{alert_table(alerts, provider)}<p><a href="/alerts">All alerts</a></p>' if alerts else "")
+                              + f'<h2>Sites</h2><table class="stack"><thead><tr><th>Site</th><th>State</th><th class="n">Sensors</th><th class="n">Open alerts</th></tr></thead>{rows}</table>', refresh=True)
+
+    def alerts(self, _):
+        (where, values), show = self.scope(), "all" if self.query.get("show") == "all" else "open"
+        client = self.query.get("client", "")
+        client = int(client) if client.isdigit() and len(client) < 12 and self.user["client_id"] is None else 0
+        number = self.query.get("page", "1")
+        number = max(1, int(number)) if number.isdigit() and len(number) < 7 else 1
+        if show == "open":
+            where += " AND handled IS NULL"
+        if client:
+            where, values = where + " AND sites.client_id = ?", (*values, client)
+        with database(self.config) as db:
+            rows = db.execute(f"SELECT alerts.*, sites.name AS site, clients.name AS client FROM alerts JOIN sites ON sites.id = alerts.site_id JOIN clients ON clients.id = sites.client_id WHERE {where} ORDER BY at DESC, alerts.id DESC LIMIT ? OFFSET ?", (*values, PAGE + 1, (number - 1) * PAGE)).fetchall()
+            clients = db.execute("SELECT id, name FROM clients ORDER BY name").fetchall() if self.user["client_id"] is None else []
+        pick = "".join(f'<option value="{c["id"]}"{" selected" if c["id"] == client else ""}>{E(c["name"])}</option>' for c in clients)
+        chooser = f'<label>Client<select name="client"><option value="">All</option>{pick}</select></label>' if clients else ""
+        both = "".join(f'<option value="{v}"{" selected" if v == show else ""}>{t}</option>' for v, t in (("open", "Open"), ("all", "Open and handled")))
+        link = lambda n, t: f'<a href="/alerts?show={show}&amp;client={client or ""}&amp;page={n}">{t}</a>'
+        turn = " ".join([link(number - 1, "Newer")] * (number > 1) + [link(number + 1, "Older")] * (len(rows) > PAGE))
+        empty = "Nothing is waiting for you." if show == "open" else "No alerts yet."
+        self.page("Alerts", f'<h1>Alerts</h1><form class="row" method="get"><label>Show<select name="show">{both}</select></label>{chooser}<button class="plain">Apply</button></form>'
+                            + (alert_table(rows[:PAGE], self.user["client_id"] is None) if rows else f"<p>{empty}</p>") + f"<p>{turn}</p>")
+
+    def one_alert(self, db, number):
+        where, values = self.scope()
+        found = db.execute(f"SELECT alerts.*, sites.name AS site, sites.client_id, clients.name AS client FROM alerts JOIN sites ON sites.id = alerts.site_id JOIN clients ON clients.id = sites.client_id WHERE alerts.id = ? AND {where}", (number, *values)).fetchone()
+        if not found:
+            raise Refused(404, "There is no such alert, or it is not yours to see.")
+        return found
+
+    def alert(self, _, number):
+        with database(self.config) as db:
+            a = self.one_alert(db, number)
+            related = db.execute("SELECT alerts.*, sites.name AS site, '' AS client FROM alerts JOIN sites ON sites.id = alerts.site_id WHERE sites.client_id = ? AND src = ? AND src != '' AND alerts.id != ? ORDER BY at DESC LIMIT 10", (a["client_id"], a["src"], a["id"])).fetchall()
+        facts = [("When", stamp(a["at"])), ("Where", f"{a['client']}, {a['site']}"), ("Source", a["src"]), ("Sensor", a["sensor"] + (f", port {a['port']}" if a["port"] else "")), ("Decoy", a["decoy"]),
+                 ("Sent" if a["kind"] != "login" else "Account", a["detail"]), ("Program", a["agent"])]
+        steps = "".join("<li>" + re.sub("`([^`]*)`", r"<code>\1</code>", E(s)) + "</li>" for s in ADVICE.get(a["event"], []))
+        if a["handled"]:
+            by = f" by {E(a['handled_by'])}" if a["handled_by"] else ""
+            state = f'<h2>Handled</h2><p>{stamp(a["handled"])}{by}</p>' + (f'<p class="wrap">{E(a["note"])}</p>' if a["note"] else "")
+            if a["handled_by"]:
+                state += f'<form method="post">{self.token()}<input type="hidden" name="do" value="reopen"><button class="plain">Open again</button></form>'
+        else:
+            state = f'<h2>Close this alert</h2><form class="box" method="post">{self.token()}<label>What was it? <small>Kept with the alert and shown in the monthly report</small><textarea name="note" maxlength="2000"></textarea></label><button>Mark as handled</button></form>'
+        self.page(headline(a), f'<h1 class="wrap">{E(headline(a))}</h1><p class="lead">{E(a["client"])}, {E(a["site"])}</p><dl>' + "".join(f"<dt>{k}</dt><dd>{E(v)}</dd>" for k, v in facts if v) + "</dl>"
+                  + (f"<h2>What to do</h2><ol>{steps}</ol>" if steps else "") + state + (f"<h2>Same source</h2>{alert_table(related, False)}" if related else ""))
+
+    def change_alert(self, fields, number):
+        with database(self.config) as db:
+            a = self.one_alert(db, number)
+            if fields.get("do") == "reopen":
+                db.execute("UPDATE alerts SET handled = NULL, handled_by = NULL WHERE id = ?", (a["id"],))
+            else:
+                db.execute("UPDATE alerts SET handled = ?, handled_by = ?, note = ? WHERE id = ?", (int(time.time()), self.user["email"], fields.get("note", "").strip()[:2000], a["id"]))
+        self.go(f"/alerts/{number}")
+
+    def one_site(self, db, number):
+        where, values = self.scope()
+        found = db.execute(f"SELECT sites.*, clients.name AS client FROM sites JOIN clients ON clients.id = sites.client_id WHERE sites.id = ? AND {where}", (number, *values)).fetchone()
+        if not found:
+            raise Refused(404, "There is no such site, or it is not yours to see.")
+        return found
+
+    def site(self, _, number):
+        now = int(time.time())
+        with database(self.config) as db:
+            s = self.one_site(db, number)
+            sensors = db.execute("SELECT * FROM sensors WHERE site_id = ? ORDER BY down DESC, address", (number,)).fetchall()
+            alerts = db.execute("SELECT alerts.*, ? AS site, '' AS client FROM alerts WHERE site_id = ? ORDER BY at DESC, id DESC LIMIT 20", (s["name"], number)).fetchall()
+        rows = "".join(f'<tr><td>{E(x["address"])}</td><td>{"<span class=soft>Unknown while the site is silent</span>" if s["down"] else "<span class=bad>Silent</span>" if x["down"] else "<span class=good>Reporting</span>" if x["heard"] else "Waiting for its first heartbeat"}</td><td data-l="Last heard">{ago(x["heard"], now) if x["heard"] else ""}</td><td data-l="Version">{E(x["version"])}</td></tr>' for x in sensors)
+        manage = ""
+        if self.user["client_id"] is None:
+            manage = (f'<h2>Manage</h2><form class="box" method="post" action="/sites/{number}/key">{self.token()}<p>Replace the site key if it may have been seen by someone else. The old one stops working at once.</p><button class="plain">Replace the key</button></form>'
+                      f'<form class="box" method="post" action="/sites/{number}/delete">{self.token()}<label>Delete this site and its alerts <small>Type its name to confirm</small><input name="confirm" autocomplete="off" required></label><button class="danger">Delete the site</button></form>')
+        self.page(s["name"], f'<h1>{E(s["client"])}, {E(s["name"])}</h1><p class="lead">{site_state(s, now)}{" Alert tool " + E(s["version"]) if s["version"] else ""}</p><h2>Sensors</h2>'
+                  + (f'<table class="stack"><thead><tr><th>Address</th><th>State</th><th>Last heard</th><th>Version</th></tr></thead>{rows}</table>' if sensors else "<p>None reported yet.</p>")
+                  + "<h2>Latest alerts</h2>" + (alert_table(alerts, False) if alerts else "<p>None yet.</p>") + manage, refresh=True)
+
+    def report(self, _, number=None):
+        number = number or self.user["client_id"]
+        if number is None or self.user["client_id"] not in (None, number):
+            raise Refused(404, "There is no such report, or it is not yours to see.")
+        today = datetime.datetime.now(datetime.timezone.utc)
+        month = self.query.get("month", "")
+        year, number_of_month = (int(month[:4]), int(month[5:])) if re.fullmatch(r"20\d\d-(0[1-9]|1[0-2])", month) else (today.year, today.month)
+        start = datetime.datetime(year, number_of_month, 1, tzinfo=datetime.timezone.utc)
+        end = datetime.datetime(year + number_of_month // 12, number_of_month % 12 + 1, 1, tzinfo=datetime.timezone.utc)
+        span = (number, int(start.timestamp()), int(end.timestamp()))
+        base = "FROM alerts JOIN sites ON sites.id = alerts.site_id WHERE sites.client_id = ? AND at >= ? AND at < ?"
+        with database(self.config) as db:
+            client = db.execute("SELECT * FROM clients WHERE id = ?", (number,)).fetchone()
+            if not client:
+                raise Refused(404, "There is no such client.")
+            counts = dict(db.execute(f"SELECT event, COUNT(*) {base} GROUP BY event", span).fetchall())
+            serious = db.execute(f"SELECT alerts.*, sites.name AS site, '' AS client {base} AND event IN ('decoy', 'login', 'hit') ORDER BY at LIMIT 200", span).fetchall()
+            sources = db.execute(f"SELECT src, COUNT(*) AS n, COUNT(DISTINCT sensor) AS sensors {base} AND src != '' GROUP BY src ORDER BY n DESC LIMIT 10", span).fetchall()
+            sites = db.execute("SELECT sites.*, (SELECT COUNT(*) FROM sensors WHERE site_id = sites.id) AS sensors FROM sites WHERE client_id = ? ORDER BY name", (number,)).fetchall()
+        found = sum(counts.get(e, 0) for e in ("decoy", "login", "hit"))
+        verdict = f"{plural(found, 'time')} something on the network touched a sensor, tried to log in to one or used a decoy." if found else "Nothing touched a sensor or a decoy this month."
+        lines = [("Decoys used", counts.get("decoy", 0)), ("Login attempts", counts.get("login", 0)), ("Other contacts with a sensor", counts.get("hit", 0)), ("Times a sensor fell silent", counts.get("sensor_down", 0)), ("Times a whole site fell silent", counts.get("site_down", 0))]
+        listed = "".join(f'<tr><td class="t">{stamp(a["at"])}</td><td class="wrap">{E(headline(a))}<small>{E(a["site"])}</small></td><td class="wrap">{E(a["note"]) or ("Handled" if a["handled"] else "<span class=bad>Still open</span>")}</td></tr>' for a in serious)
+        self.page("Report", f'<h1>{E(client["name"])}</h1><p class="lead">Intrusion detection report, {start.strftime("%B %Y")}{" (so far)" if end > today else ""}</p><p>{verdict}</p>'
+                  f'<form class="row noprint" method="get"><label>Month<input type="month" name="month" value="{year}-{number_of_month:02d}"></label><button class="plain">Show</button></form>'
+                  '<table>' + "".join(f'<tr><td>{k}</td><td class="n">{v}</td></tr>' for k, v in lines) + "</table>"
+                  + (f'<h2>What happened</h2><div class="scroll"><table><tr><th>When</th><th>Event</th><th>Outcome</th></tr>{listed}</table></div>' + ("<p>Only the first 200 are listed.</p>" if len(serious) == 200 else "") if serious else "")
+                  + ("<h2>Sources</h2><table><tr><th>Address</th><th class=n>Alerts</th><th class=n>Sensors touched</th></tr>" + "".join(f'<tr><td>{E(x["src"])}</td><td class="n">{x["n"]}</td><td class="n">{x["sensors"]}</td></tr>' for x in sources) + "</table>" if sources else "")
+                  + "<h2>What is being watched</h2>" + ("<table><tr><th>Site</th><th class=n>Sensors</th></tr>" + "".join(f'<tr><td>{E(x["name"])}</td><td class="n">{x["sensors"]}</td></tr>' for x in sites) + "</table>" if sites else "<p>No sites yet.</p>"))
+
+    # -- providers managing clients ----------------------------------------------------------
+    def clients(self, _, said=""):
+        with database(self.config) as db:
+            rows = db.execute("SELECT clients.*, (SELECT COUNT(*) FROM sites WHERE client_id = clients.id) AS sites, (SELECT COUNT(*) FROM users WHERE client_id = clients.id) AS people FROM clients ORDER BY name").fetchall()
+        table = '<table class="stack"><thead><tr><th>Client</th><th class="n">Sites</th><th class="n">People</th></tr></thead>' + "".join(f'<tr><td><a href="/clients/{c["id"]}">{E(c["name"])}</a></td><td class="n" data-l="Sites">{c["sites"]}</td><td class="n" data-l="People">{c["people"]}</td></tr>' for c in rows) + "</table>"
+        self.page("Clients", f'<h1>Clients</h1>{said}' + (table if rows else "<p>None yet.</p>") + f'<h2>Add a client</h2><form class="box" method="post">{self.token()}<label>Company name<input name="name" maxlength="80" required></label><button>Add client</button></form>')
+
+    def add_client(self, fields):
+        name = name_of(fields)
+        with database(self.config) as db:
+            try:
+                number = db.execute("INSERT INTO clients (name, created) VALUES (?, ?)", (name, int(time.time()))).lastrowid
+            except sqlite3.IntegrityError:
+                raise Refused(409, "There is already a client with that name.")
+            note(db, self.user, f"added client {name}", number)
+        self.go(f"/clients/{number}")
+
+    def one_client(self, db, number):
+        found = db.execute("SELECT * FROM clients WHERE id = ?", (number,)).fetchone()
+        if not found:
+            raise Refused(404, "There is no such client.")
+        return found
+
+    def client(self, _, number, said=""):
+        now = int(time.time())
+        with database(self.config) as db:
+            c = self.one_client(db, number)
+            sites = db.execute("SELECT * FROM sites WHERE client_id = ? ORDER BY name", (number,)).fetchall()
+            people = db.execute("SELECT * FROM users WHERE client_id = ? ORDER BY email", (number,)).fetchall()
+            history = db.execute("SELECT * FROM audit WHERE client_id = ? ORDER BY id DESC LIMIT 15", (number,)).fetchall()
+        listed = "".join(f'<tr><td><a href="/sites/{s["id"]}">{E(s["name"])}</a></td><td>{site_state(s, now)}</td></tr>' for s in sites)
+        who = "".join(f'<tr><td class="wrap">{E(p["email"])}</td><td>{"Two-step sign-in on" if p["totp"] else "Password only" if p["password"] else "Has not chosen a password"}</td><td><div class="row"><form method="post" action="/people/{p["id"]}/link">{self.token()}<button class="plain">Reset sign-in</button></form><form method="post" action="/people/{p["id"]}/delete">{self.token()}<button class="danger">Remove</button></form></div></td></tr>' for p in people)
+        self.page(c["name"], f'<h1>{E(c["name"])}</h1><p class="lead"><a href="/clients/{number}/report">Monthly report</a></p>{said}<h2>Sites</h2>' + (f"<table>{listed}</table>" if sites else "<p>None yet. A site is one network with one alert host.</p>")
+                  + f'<form class="box" method="post" action="/clients/{number}/sites">{self.token()}<label>Add a site<input name="name" maxlength="80" placeholder="Head office" required></label><button>Add site</button></form>'
+                  + "<h2>People</h2><p>They see this client only, and can close its alerts. Resetting someone's sign-in ends their old password at once and gives you a new link to send them.</p>" + (f'<div class="scroll"><table>{who}</table></div>' if people else "")
+                  + f'<form class="box" method="post" action="/clients/{number}/people">{self.token()}<label>Add a person by email<input name="email" type="email" maxlength="200" required></label><button>Add person</button></form>'
+                  + ("<h2>History</h2><table>" + "".join(f'<tr><td class="t">{stamp(h["at"])}</td><td class="wrap">{E(h["who"])} {E(h["what"])}</td></tr>' for h in history) + "</table>" if history else "")
+                  + f'<h2>Delete</h2><form class="box" method="post" action="/clients/{number}/delete">{self.token()}<label>Delete this client with its sites, people and alerts <small>Type its name to confirm</small><input name="confirm" autocomplete="off" required></label><button class="danger">Delete the client</button></form>')
+
+    def delete_client(self, fields, number):
+        with database(self.config) as db:
+            c = self.one_client(db, number)
+            if fields.get("confirm", "").strip() != c["name"]:
+                raise Refused(400, "The name you typed does not match, so nothing was deleted.")
+            db.execute("DELETE FROM clients WHERE id = ?", (number,))
+            db.execute("DELETE FROM audit WHERE client_id = ?", (number,))
+            note(db, self.user, f"deleted client {c['name']}")
+        self.go("/clients")
+
+    def show_key(self, s, key):
+        self.page("Connect the site", f'<h1>Connect {E(s["name"])}</h1><p class="lead">On that site\'s alert host. The key is shown only now.</p><ol><li>Save the key:<pre>sudo sh -c \'umask 077; echo {E(key)} &gt; /etc/sentinelpot/hub.key\'</pre></li>'
+                  f'<li>Add to <code>/etc/sentinelpot/alert.conf</code>:<pre>hub = {E(self.config.url)}\nhub_key_file = /etc/sentinelpot/hub.key</pre></li><li>Restart it, and send a test alert:<pre>sudo systemctl restart sentinelpot-alert\nsudo sentinelpot-alert --test</pre></li></ol><p>The site turns to "Reporting" within a minute.</p><p><a class="button" href="/sites/{s["id"]}">Go to the site</a></p>')
+
+    def add_site(self, fields, number):
+        name, key = name_of(fields), "sp_" + secrets.token_urlsafe(32)
+        with database(self.config) as db:
+            self.one_client(db, number)
+            try:
+                made = db.execute("INSERT INTO sites (client_id, name, key, created) VALUES (?, ?, ?, ?)", (number, name, digest(key), int(time.time()))).lastrowid
+            except sqlite3.IntegrityError:
+                raise Refused(409, "This client already has a site with that name.")
+            note(db, self.user, f"added site {name}", number)
+        self.show_key({"id": made, "name": name}, key)
+
+    def replace_key(self, _, number):
+        key = "sp_" + secrets.token_urlsafe(32)
+        with database(self.config) as db:
+            s = self.one_site(db, number)
+            db.execute("UPDATE sites SET key = ? WHERE id = ?", (digest(key), number))
+            note(db, self.user, f"replaced the key of site {s['name']}", s["client_id"])
+        self.show_key(s, key)
+
+    def delete_site(self, fields, number):
+        with database(self.config) as db:
+            s = self.one_site(db, number)
+            if fields.get("confirm", "").strip() != s["name"]:
+                raise Refused(400, "The name you typed does not match, so nothing was deleted.")
+            db.execute("DELETE FROM sites WHERE id = ?", (number,))
+            note(db, self.user, f"deleted site {s['name']}", s["client_id"])
+        self.go(f"/clients/{s['client_id']}")
+
+    def link_said(self, email, token):
+        return f'<div class="said" role="status"><p>Send this link to {E(email)} yourself. It works once, for three days, and lets them choose a password.</p><pre>{E(self.config.url)}/setup/{token}</pre></div>'
+
+    def add_person(self, fields, number):
+        email, now = fields.get("email", "").strip()[:200], int(time.time())
+        if not re.fullmatch(r"[^@\s<>\"]+@[^@\s<>\"]+", email):
+            raise Refused(400, "That is not an email address.")
+        with database(self.config) as db:
+            self.one_client(db, number)
+            try:
+                user = db.execute("INSERT INTO users (email, client_id, created) VALUES (?, ?, ?)", (email, number, now)).lastrowid
+            except sqlite3.IntegrityError:
+                raise Refused(409, "Someone with that email already has an account.")
+            token = invite(db, user, now)
+            note(db, self.user, f"added {email}", number)
+        self.client(fields, number, self.link_said(email, token))
+
+    def person(self, db, number):
+        found = db.execute("SELECT * FROM users WHERE id = ? AND client_id IS NOT NULL", (number,)).fetchone()
+        if not found:
+            raise Refused(404, "There is no such person.")
+        return found
+
+    def new_link(self, fields, number):
+        with database(self.config) as db:
+            p = self.person(db, number)
+            token = invite(db, number, int(time.time()))
+            # The person may have lost the phone too, and an intruder's sessions must end.
+            db.execute("UPDATE users SET password = NULL, totp = NULL WHERE id = ?", (number,))
+            db.execute("DELETE FROM sessions WHERE user_id = ?", (number,))
+            note(db, self.user, f"made a new link for {p['email']}", p["client_id"])
+        self.client(fields, p["client_id"], self.link_said(p["email"], token))
+
+    def remove_person(self, _, number):
+        with database(self.config) as db:
+            p = self.person(db, number)
+            db.execute("DELETE FROM users WHERE id = ?", (number,))
+            note(db, self.user, f"removed {p['email']}", p["client_id"])
+        self.go(f"/clients/{p['client_id']}")
+
+    # -- one's own account -----------------------------------------------------------------
+    def account(self, _, said="", secret=None, status=200):
+        if self.user["totp"]:
+            steps = f'<form class="box" method="post" action="/account/code/off">{self.token()}<p class="good">On: signing in needs a code from your app.</p><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button class="danger">Turn off</button></form>'
+        else:
+            secret = secret or base64.b32encode(secrets.token_bytes(20)).decode()
+            grouped = " ".join(secret[i:i + 4] for i in range(0, 32, 4))
+            steps = (f'<form class="box" method="post" action="/account/code/on">{self.token()}<input type="hidden" name="secret" value="{secret}"><p>Add an account in an authenticator app, choose "enter a setup key", and type this key (time-based):</p><pre>{grouped}</pre>'
+                     '<label>The code the app shows now<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button>Turn on</button></form>')
+        self.page("Account", f'<h1>Account</h1><p class="lead">{E(self.user["email"])}</p>{said}<h2>Two-step sign-in</h2>{steps}<h2>Change password</h2><form class="box" method="post">{self.token()}<label>Current password<input name="password" type="password" autocomplete="current-password" required></label>{NEW_PASSWORD}<button>Change password</button></form>', status)
+
+    def confirm(self, fields):
+        now, limits = int(time.time()), {("confirm", self.user["id"]): 8}
+        if self.server.throttle.blocked(limits, now):
+            raise Refused(429, "Too many failed attempts. Wait 15 minutes and try again.")
+        if not check_password(fields.get("password", "")[:200], self.user["password"]):
+            self.server.throttle.fail(limits, now)
+            raise Refused(403, "The password is wrong. Nothing was changed.")
+
+    def change_password(self, fields):
+        self.confirm(fields)
+        stored = hash_password(new_password(fields))
+        with database(self.config) as db:
+            db.execute("UPDATE users SET password = ? WHERE id = ?", (stored, self.user["id"]))
+            db.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (self.user["id"], self.user["token"]))
+            note(db, self.user, "changed their password", self.user["client_id"])
+        self.account(fields, '<div class="said" role="status">Password changed. Other devices were signed out.</div>')
+
+    def code_on(self, fields):
+        self.confirm(fields)
+        secret = fields.get("secret", "")
+        if self.user["totp"] or not re.fullmatch(r"[A-Z2-7]{32}", secret):
+            raise Refused(400, "Reload the page and try again.")
+        step = check_totp(secret, fields.get("code", ""), 0, int(time.time()))
+        if step is None:
+            return self.account(fields, '<div class="said no" role="alert">That code does not fit the key. Check the clock on your phone and try the next code.</div>', secret, 400)
+        with database(self.config) as db:
+            db.execute("UPDATE users SET totp = ?, totp_used = ? WHERE id = ?", (secret, step, self.user["id"]))
+            note(db, self.user, "turned on two-step sign-in", self.user["client_id"])
+        self.go("/account")
+
+    def code_off(self, fields):
+        self.confirm(fields)
+        with database(self.config) as db:
+            db.execute("UPDATE users SET totp = NULL WHERE id = ?", (self.user["id"],))
+            note(db, self.user, "turned off two-step sign-in", self.user["client_id"])
+        self.go("/account")
+
+
+NEW_PASSWORD = '<label>New password <small>At least 12 characters</small><input name="new" type="password" autocomplete="new-password" minlength="12" maxlength="200" required></label><label>New password again<input name="again" type="password" autocomplete="new-password" minlength="12" maxlength="200" required></label>'
+
+
+def new_password(fields):
+    password = fields.get("new", "")
+    if password != fields.get("again"):
+        raise Refused(400, "The two passwords are not the same.")
+    if not 12 <= len(password) <= 200 or len(set(password)) < 5:
+        raise Refused(400, "Choose a password of at least 12 characters that is not one character repeated.")
+    return password
+
+
+def name_of(fields):
+    name = " ".join("".join(c for c in fields.get("name", "") if c.isprintable()).split())[:80]
+    if not name:
+        raise Refused(400, "A name is needed.")
+    return name
+
+
+def site_state(s, now):
+    if not s["seen"]:
+        return "Not connected yet."
+    if s["down"]:
+        return f'<span class="bad">Silent since {stamp(s["seen"])}.</span>'
+    return f'<span class="good">Reporting.</span> <span class="soft">Last heard {ago(s["seen"], now)}.</span>'
+
+
+def alert_table(rows, clients):
+    return ('<table class="stack"><thead><tr><th>When</th><th>What</th><th>Where</th></tr></thead>' + "".join(
+        f'<tr><td class="t">{stamp(a["at"])}</td><td class="wrap"><a href="/alerts/{a["id"]}"{" class=bad" if a["event"] in SERIOUS and not a["handled"] else ""}>{E(headline(a))}</a>'
+        f'{"<small>Handled</small>" if a["handled"] and a["handled_by"] else ""}</td><td>{E((a["client"] + ", " if clients else "") + a["site"])}</td></tr>' for a in rows) + "</table>")
+
+
+N = r"([0-9]{1,12})"
+ROUTES = [
+    (r"/login", "GET", "anyone", Handler.login_page), (r"/login", "POST", "anyone", Handler.login), (r"/logout", "POST", "user", Handler.logout),
+    (r"/setup/([A-Za-z0-9_-]{43})", "GET", "anyone", Handler.setup_page), (r"/setup/([A-Za-z0-9_-]{43})", "POST", "anyone", Handler.choose_password),
+    (r"/", "GET", "user", Handler.overview), (r"/alerts", "GET", "user", Handler.alerts), (rf"/alerts/{N}", "GET", "user", Handler.alert), (rf"/alerts/{N}", "POST", "user", Handler.change_alert),
+    (rf"/sites/{N}", "GET", "user", Handler.site), (r"/report", "GET", "user", Handler.report), (rf"/clients/{N}/report", "GET", "user", Handler.report),
+    (r"/account", "GET", "user", Handler.account), (r"/account", "POST", "user", Handler.change_password), (r"/account/code/on", "POST", "user", Handler.code_on), (r"/account/code/off", "POST", "user", Handler.code_off),
+    (r"/clients", "GET", "provider", Handler.clients), (r"/clients", "POST", "provider", Handler.add_client), (rf"/clients/{N}", "GET", "provider", Handler.client), (rf"/clients/{N}/delete", "POST", "provider", Handler.delete_client),
+    (rf"/clients/{N}/sites", "POST", "provider", Handler.add_site), (rf"/clients/{N}/people", "POST", "provider", Handler.add_person),
+    (rf"/sites/{N}/key", "POST", "provider", Handler.replace_key), (rf"/sites/{N}/delete", "POST", "provider", Handler.delete_site),
+    (rf"/people/{N}/link", "POST", "provider", Handler.new_link), (rf"/people/{N}/delete", "POST", "provider", Handler.remove_person),
+]
+
+
+# ---- running -----------------------------------------------------------------------
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, config):
+        self.config, self.throttle = config, Throttle()
+        self.address_family = socket.AF_INET6 if ":" in config.listen[0] else socket.AF_INET
+        self.slots = threading.BoundedSemaphore(MAX_THREADS)
+        super().__init__(config.listen, Handler)
+
+    def process_request(self, request, address):
+        self.slots.acquire()
+        super().process_request(request, address)
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, *_):
+        kind, error = sys.exc_info()[:2]
+        if not issubclass(kind, OSError):    # anything else than a visitor who went away
+            log(f"error in a connection: {kind.__name__}: {error}")
+
+
+def serve(config):
+    prepare(config)
+    server = Server(config)
+    stop = threading.Event()
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: stop.set())
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log(f"listening on {config.listen[0]}:{config.listen[1]} for {config.url}")
+    if not config.webhook:
+        log("warning: no `webhook`: nobody is told when a whole site goes silent")
+    # Sites get a full timeout to report after a restart of this console.
+    with database(config) as db:
+        db.execute("UPDATE sites SET seen = ? WHERE seen > 0 AND down = 0", (int(time.time()),))
+    while not stop.wait(15):
+        try:
+            upkeep(config, int(time.time()))
+        except sqlite3.Error as e:
+            log(f"upkeep: {e}")
+    server.shutdown()
+    log("stopped")
+
+
+def add_provider(config, email):
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+", email):
+        raise ConfigError(f"`{email}` is not an email address")
+    prepare(config)
+    now = int(time.time())
+    with database(config) as db:
+        user = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        if user and user["client_id"] is not None:
+            raise ConfigError(f"{email} belongs to a client; remove it there first")
+        if user:
+            db.execute("UPDATE users SET password = NULL, totp = NULL WHERE id = ?", (user["id"],))
+            db.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+        number = user["id"] if user else db.execute("INSERT INTO users (email, created) VALUES (?, ?)", (email, now)).lastrowid
+        token = invite(db, number, now)
+        note(db, "command line", f"{'reset' if user else 'added'} provider {email}")
+    print(f"{config.url}/setup/{token}")
+    log("Open this link within three days to choose a password. It works once.")
+
+
+def become_owner(config):
+    """Run by root, act as the user the service runs as, so that it can still open what is written."""
+    folder = os.path.dirname(config.database)
+    if os.geteuid() == 0 and os.path.isdir(folder) and os.stat(folder).st_uid != 0:
+        owner = os.stat(folder)
+        os.setgroups([])
+        os.setgid(owner.st_gid)
+        os.setuid(owner.st_uid)
+
+
+def backup(config, path):
+    if not os.path.exists(config.database):
+        raise ConfigError(f"there is no database at {config.database}")
+    os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))     # never over an older backup
+    source, target = sqlite3.connect(config.database, timeout=10), sqlite3.connect(path)
+    with contextlib.closing(source), contextlib.closing(target):
+        source.backup(target)
+    log(f"saved {path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-c", "--config", default="/etc/sentinelpot-hub/hub.conf")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true")
+    action.add_argument("--add-provider", metavar="EMAIL")
+    action.add_argument("--backup", metavar="FILE")
+    a = parser.parse_args()
+    try:
+        config = Config.load(a.config)
+        if a.check:
+            print(config.describe())
+            return 0
+        become_owner(config)
+        if a.backup:
+            backup(config, a.backup)
+        elif a.add_provider:
+            add_provider(config, a.add_provider)
+        else:
+            serve(config)
+        return 0
+    except ConfigError as e:
+        log(f"sentinelpot-hub: {e}")
+        return 78
+    except (OSError, sqlite3.Error) as e:
+        log(f"sentinelpot-hub: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

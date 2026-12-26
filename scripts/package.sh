@@ -26,7 +26,7 @@ rm -rf "$stage" "dist/$name.tar.gz" "dist/$name.tar.gz.sha256"
 mkdir -p "$stage"
 cp "target/$target/release/observer" "$stage/observer"
 cp "target/$target/release/status" "$stage/observer-status"
-cp -R install.sh deploy collector docs README.md LICENSE NOTICE SECURITY.md "$stage/"
+cp -R install.sh deploy collector hub docs README.md LICENSE NOTICE SECURITY.md "$stage/"
 find "$stage" -name __pycache__ -prune -exec rm -rf {} +
 
 # Fixed ordering, ownership and timestamps, so the same commit gives the same archive.

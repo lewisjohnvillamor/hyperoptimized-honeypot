@@ -23,6 +23,7 @@ jobs:
         run: |
           python3 tests/blocklist_test.py
           python3 tests/alert_test.py
+          python3 hub/hub_test.py
           DESTDIR="$PWD/collector-stage" collector/install.sh
           DESTDIR="$PWD/collector-stage" collector/install-alert.sh
       - name: Static build and integration tests

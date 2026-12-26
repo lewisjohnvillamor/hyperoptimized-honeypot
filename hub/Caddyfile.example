@@ -1,0 +1,7 @@
+# /etc/caddy/Caddyfile: gets and renews the HTTPS certificate by itself.
+console.example.com {
+	request_body {
+		max_size 64KB
+	}
+	reverse_proxy 127.0.0.1:8095
+}

@@ -1,0 +1,130 @@
+#!/bin/sh
+# sentinelpot-setup - turn this machine into a decoy, by answering a few questions.
+#
+#   sudo sentinelpot-setup
+#   sudo sentinelpot-setup --look linux|windows [--name NAME] [--webhook URL] --yes
+#
+# Writes /etc/sentinelpot/observer.conf (and alert.conf, when alerts are wanted),
+# keeping a copy of what was there, then starts the services. It never touches
+# the firewall or your SSH server.
+set -eu
+
+ETC="${SENTINELPOT_ETC:-/etc/sentinelpot}"
+look='' name='' webhook='' yes=false asked=true
+say() { printf '%s\n' "$*"; }
+fail() { printf 'sentinelpot-setup: %s\n' "$*" >&2; exit 1; }
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --look|--name|--webhook) [ $# -ge 2 ] || fail "$1 needs a value"; eval "${1#--}=\$2"; shift ;;
+    --yes) yes=true asked=false ;;
+    -h|--help) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    *) fail "unknown option $1 (try --help)" ;;
+    esac
+    shift
+done
+[ "$(id -u)" = 0 ] || fail "run this with sudo"
+command -v observer >/dev/null || fail "observer is not installed"
+$asked && [ ! -t 0 ] && fail "nobody to ask: give --look and --yes"
+ask() { printf '%s' "$1" >&2; read -r answer || fail "stopped; nothing was changed"; printf '%s' "$answer"; }
+
+if [ -z "$look" ]; then
+    $asked || fail "--look is needed with --yes"
+    say "What should this machine look like to an intruder?"
+    say "  1  a Linux server    (SSH, web sign-in page, MySQL, PostgreSQL, Redis)"
+    say "  2  a Windows server  (file sharing, Remote Desktop, SQL Server)"
+    case "$(ask 'Choose 1 or 2: ')" in 1) look=linux ;; 2) look=windows ;; *) fail "choose 1 or 2; nothing was changed" ;; esac
+fi
+case "$look" in
+linux) wanted="22:ssh 80:weblogin 3306:mysql 5432:postgres 6379:redis" ;;
+windows) wanted="445:smb 1433:mssql 3389:rdp" ;;
+*) fail "--look must be linux or windows" ;;
+esac
+
+default="$(hostname 2>/dev/null | cut -d. -f1 | tr -cd 'A-Za-z0-9-' | cut -c1-15)"
+if [ -z "$name" ] && $asked; then
+    say ""; say "What name should it show? Something dull, like the servers around it."
+    name="$(ask "Name [$default]: ")"
+fi
+name="${name:-$default}"
+printf '%s' "$name" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9-]{0,14}' || fail "the name may have up to 15 letters, digits and hyphens; nothing was changed"
+
+alerts=false keep=false
+if command -v sentinelpot-alert >/dev/null; then
+    if grep -Eqs '^[[:space:]]*(webhook|command|hub)[[:space:]]*=' "$ETC/alert.conf"; then
+        alerts=true keep=true
+        [ -z "$webhook" ] || fail "alerts are already set up in $ETC/alert.conf; change the webhook there. Nothing was changed"
+    elif [ -z "$webhook" ] && $asked; then
+        say ""; say "Where should alerts go? Paste a Slack or Mattermost webhook address,"
+        say "or press Enter to do this later."
+        webhook="$(ask 'Webhook: ')"
+    fi
+    [ -z "$webhook" ] || alerts=true
+elif [ -n "$webhook" ]; then
+    fail "install sentinelpot-alert first, so that there is something to send alerts. Nothing was changed"
+fi
+case "$webhook" in *[[:space:]]*) fail "the webhook address contains a space; nothing was changed" ;; ''|https://*|http://127.0.0.1[:/]*) ;; *) fail "the webhook address must start with https://; nothing was changed" ;; esac
+
+# Checked before anything is written.
+[ -d "$ETC" ] || fail "$ETC does not exist; is sentinelpot installed?"
+
+# Leave alone every port that something else on this machine uses.
+listen='' ports='' skipped=''
+for entry in $wanted; do
+    port="${entry%%:*}"
+    if ss -Hltnp "sport = :$port" 2>/dev/null | grep -vq '"observer"'; then
+        skipped="$skipped $port"
+    else
+        listen="${listen}listen = 0.0.0.0:$port ${entry#*:}
+"
+        ports="$ports $port"
+    fi
+done
+[ -n "$ports" ] || fail "every port this decoy needs is in use by something else; nothing was changed"
+
+say ""
+say "This will open these ports to everyone who can reach this machine:$ports"
+say "Every connection to them will be recorded$($alerts && echo ' and raise an alert')."
+[ -z "$skipped" ] || say "Left alone, because another program uses them:$skipped"
+case " $skipped " in *" 22 "*) say "  (22 is probably your real SSH. To offer it too, move SSH first: see the walkthrough.)" ;; esac
+say "Use a machine that holds nothing important."
+$yes || case "$(ask 'Go ahead? [y/N] ')" in y|Y|yes) ;; *) say "Nothing was changed."; exit 0 ;; esac
+
+stamp="$(date +%Y%m%d-%H%M%S)"
+umask 022
+replace() { # file, mode; content on standard input
+    if [ -e "$ETC/$1" ]; then cp -p "$ETC/$1" "$ETC/$1.$stamp"; say "Kept the old settings in $ETC/$1.$stamp"; fi
+    (umask 077; cat > "$ETC/$1.new"); chmod "$2" "$ETC/$1.new"; mv "$ETC/$1.new" "$ETC/$1"
+}
+{
+    printf '# Written by sentinelpot-setup. All settings: observer --help\n%shostname = %s\njournal = /var/lib/sentinelpot/events.log\n' "$listen" "$name"
+    if $alerts && ! $keep; then printf '\n# Every record also goes to sentinelpot-alert on this machine.\nforward = 127.0.0.1:5515\nforward_key_file = %s/forward.key\n' "$ETC"; fi
+    if $keep; then grep -E '^[[:space:]]*(forward|forward_key_file|heartbeat_seconds)[[:space:]]*=' "$ETC/observer.conf" 2>/dev/null || true; fi
+} > "$ETC/.observer.$$"
+replace observer.conf 644 < "$ETC/.observer.$$"; rm -f "$ETC/.observer.$$"
+observer --check --config "$ETC/observer.conf" >/dev/null
+if $alerts && ! $keep; then
+    if [ ! -s "$ETC/forward.key" ]; then (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$ETC/forward.key"); fi
+    printf '# Written by sentinelpot-setup. All settings: /usr/share/doc/sentinelpot-alert/ or collector/alert.conf\nname = %s\nwebhook = %s\nlisten = 127.0.0.1:5515\nsensor = 127.0.0.1\nkey_file = %s/forward.key\n' "$name" "$webhook" "$ETC" | replace alert.conf 600
+    sentinelpot-alert --config "$ETC/alert.conf" --check >/dev/null
+fi
+
+if [ ! -d /run/systemd/system ]; then say "Settings written. systemd is not running here, so nothing was started."; exit 0; fi
+units=observer
+$alerts && units="observer sentinelpot-alert"
+# shellcheck disable=SC2086
+systemctl enable $units >/dev/null 2>&1
+# shellcheck disable=SC2086
+systemctl restart $units
+sleep 2
+for unit in $units; do
+    systemctl is-active --quiet "$unit" || { journalctl --no-pager -n 10 -u "$unit" >&2; fail "$unit did not start; the lines above say why"; }
+done
+say ""; say "Running."
+if $alerts; then
+    if sentinelpot-alert --config "$ETC/alert.conf" --test 2>/dev/null; then say "A test alert was sent: check that it arrived."; else say "The test alert could NOT be delivered. See: sudo sentinelpot-alert --test"; fi
+fi
+if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    say "Your firewall is on. Let visitors in with:"; say "  sudo ufw allow $(echo $ports | tr ' ' ',')/tcp"
+fi
+say "Now try it from another computer:  nc -vz ADDRESS_OF_THIS_MACHINE $(echo $ports | cut -d' ' -f1)"
+say "And see what was recorded:         sudo observer-status /var/lib/sentinelpot/events.log"

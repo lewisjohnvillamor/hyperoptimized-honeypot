@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if ! getent passwd sentinelpot-hub >/dev/null; then
+        adduser --system --group --quiet --home /var/lib/sentinelpot-hub --no-create-home sentinelpot-hub
+    fi
+    install -d -m 0700 -o sentinelpot-hub -g sentinelpot-hub /var/lib/sentinelpot-hub
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        if [ -n "$2" ]; then
+            deb-systemd-invoke try-restart sentinelpot-hub.service || echo "sentinelpot-hub: failed to restart; see: journalctl -u sentinelpot-hub" >&2
+        fi
+    fi
+    if [ -z "$2" ]; then
+        echo
+        echo "sentinelpot-hub installed; nothing is running yet."
+        echo "Set it up with step 2 of /usr/share/doc/sentinelpot-hub/README.md"
+    fi
+fi
+exit 0

@@ -26,6 +26,9 @@ if [ "$1" = configure ]; then
 sentinelpot installed. The service is not started, and the default
 configuration listens on 127.0.0.1:8089 only.
 
+Easiest: answer a few questions with   sudo sentinelpot-setup
+Or by hand:
+
   1. Edit    /etc/sentinelpot/observer.conf
   2. Check   observer --check --config /etc/sentinelpot/observer.conf
   3. Start   sudo systemctl enable --now observer

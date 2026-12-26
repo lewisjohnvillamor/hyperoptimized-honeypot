@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[Unit]
+Description=sentinelpot hub (console for many sites)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The configuration holds the webhook address, so it stays root-only on disk.
+LoadCredential=hub.conf:/etc/sentinelpot-hub/hub.conf
+ExecStart=/usr/local/sbin/sentinelpot-hub --config %d/hub.conf
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=78
+User=sentinelpot-hub
+StateDirectory=sentinelpot-hub
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+MemoryMax=512M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

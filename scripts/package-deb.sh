@@ -4,6 +4,7 @@
 #   sentinelpot            the sensor: static binaries, systemd unit, sample config
 #   sentinelpot-alert      notify when a sensor is touched (Python, no other dependencies)
 #   sentinelpot-blocklist  temporary ufw blocks from sensor records
+#   sentinelpot-hub        console for many sites (AGPL)
 #
 #   scripts/package-deb.sh [TARGET]    default: x86_64-unknown-linux-musl
 #
@@ -43,6 +44,10 @@ common() {
     doc="$2/usr/share/doc/$1"
     install -d "$doc"
     {
+        license=Apache-2.0 where="the full text of the Apache License 2.0 can be found in
+ /usr/share/common-licenses/Apache-2.0"
+        if [ "$1" = sentinelpot-hub ]; then license=AGPL-3.0-or-later where="see also
+ /usr/share/doc/sentinelpot-hub/LICENSE; the full text is at https://www.gnu.org/licenses/"; fi
         cat <<TEXT
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: sentinelpot
@@ -50,9 +55,8 @@ Source: $homepage
 
 Files: *
 Copyright: $(date -u -d "@$SOURCE_DATE_EPOCH" +%Y) sentinelpot contributors
-License: Apache-2.0
- On Debian systems, the full text of the Apache License 2.0 can be found in
- /usr/share/common-licenses/Apache-2.0.
+License: $license
+ On Debian systems, $where.
 TEXT
         if [ "$1" = sentinelpot ]; then
             cat <<'TEXT'
@@ -101,6 +105,9 @@ TEXT
                 echo "sentinelpot: statically-linked-binary [usr/bin/$binary]"
                 echo "sentinelpot: shared-library-lacks-prerequisites [usr/bin/$binary]"
             done ;;
+        sentinelpot-hub)
+            echo "# Holds the webhook address."
+            echo "sentinelpot-hub: non-standard-file-perm 0600 != 0644 [etc/sentinelpot-hub/hub.conf]" ;;
         sentinelpot-alert)
             echo "# Holds the webhook address, which for most chat services is a credential."
             echo "sentinelpot-alert: non-standard-file-perm 0600 != 0644 [etc/sentinelpot/alert.conf]" ;;
@@ -144,10 +151,12 @@ root="$work/sentinelpot"
 install -d "$root/usr/bin" "$root/usr/lib/systemd/system" "$root/etc/sentinelpot"
 install -m 0755 "target/$target/release/observer" "$root/usr/bin/observer"
 install -m 0755 "target/$target/release/status" "$root/usr/bin/observer-status"
+install -d "$root/usr/sbin"
+install -m 0755 deploy/sentinelpot-setup "$root/usr/sbin/sentinelpot-setup"
 sed 's|/usr/local/bin/|/usr/bin/|g' deploy/observer.service > "$root/usr/lib/systemd/system/observer.service"
 install -m 0644 deploy/observer.conf "$root/etc/sentinelpot/observer.conf"
 common sentinelpot "$root"
-install -m 0644 README.md NOTICE SECURITY.md docs/WALKTHROUGH.md docs/INTERNAL.md docs/BLOCKLIST.md "$root/usr/share/doc/sentinelpot/"
+install -m 0644 README.md NOTICE SECURITY.md docs/REFERENCE.md docs/WALKTHROUGH.md docs/INTERNAL.md docs/BLOCKLIST.md "$root/usr/share/doc/sentinelpot/"
 build sentinelpot "$root" "$arch" "" \
     "lightweight low-interaction honeypot sensor" \
     "A single-threaded epoll sensor that listens on chosen ports, presents just enough of SSH, HTTP, FTP, SMB, RDP, MySQL, PostgreSQL, Redis or SQL Server to be taken for the real service, refuses every login, and writes one escaped line per connection to a size-bounded journal. Records can be forwarded as signed syslog over UDP. Statically linked; drops privileges before reading network input. Intended as an internal tripwire or an internet-facing scan sensor."
@@ -178,3 +187,16 @@ install -m 0644 docs/BLOCKLIST.md "$root/usr/share/doc/sentinelpot-blocklist/"
 build sentinelpot-blocklist "$root" all "python3 (>= 3.8), ufw" \
     "temporary ufw blocks from sentinelpot sensor records" \
     "Turns records from sentinelpot sensors, received as signed UDP or pulled over SSH, into ufw deny rules that expire. Dry-run by default; never blocks allowlisted, private or local addresses; caps and throttles the number of blocks. Runs on the servers being protected, not on the sensor."
+
+# --- sentinelpot-hub ---------------------------------------------------------
+root="$work/sentinelpot-hub"
+install -d "$root/usr/sbin" "$root/usr/lib/systemd/system" "$root/etc/sentinelpot-hub"
+sed '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3|' hub/sentinelpot-hub > "$root/usr/sbin/sentinelpot-hub"
+chmod 0755 "$root/usr/sbin/sentinelpot-hub"
+sed 's|/usr/local/sbin/|/usr/sbin/|g' hub/sentinelpot-hub.service > "$root/usr/lib/systemd/system/sentinelpot-hub.service"
+install -m 0600 hub/hub.conf "$root/etc/sentinelpot-hub/hub.conf"
+common sentinelpot-hub "$root"
+install -m 0644 hub/README.md hub/LICENSE hub/Caddyfile.example "$root/usr/share/doc/sentinelpot-hub/"
+build sentinelpot-hub "$root" all "python3 (>= 3.8), adduser" \
+    "one console for the sentinelpot sensors of many sites" \
+    "Collects alerts and sensor status that sentinelpot-alert reports from each site over HTTPS, shows what needs attention, notices sites that fall silent, and makes monthly reports. Each client's people see only their own sites. Runs on loopback behind a web server that provides HTTPS, such as Caddy."

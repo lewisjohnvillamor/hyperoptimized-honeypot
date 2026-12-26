@@ -23,7 +23,7 @@ have_systemd() { [ -z "$DESTDIR" ] && [ -d /run/systemd/system ]; }
 case "$action" in
 --uninstall)
     if have_systemd; then systemctl disable --now observer.service 2>/dev/null || true; fi
-    rm -f "$BIN/observer" "$BIN/observer-status" "$UNIT"
+    rm -f "$BIN/observer" "$BIN/observer-status" "$DESTDIR/usr/local/sbin/sentinelpot-setup" "$UNIT"
     if have_systemd; then systemctl daemon-reload; fi
     echo "Removed binaries and unit. Kept $ETC and /var/lib/sentinelpot; delete them by hand if unwanted."
     exit 0 ;;
@@ -48,6 +48,8 @@ fi
 install -d -m 0755 "$BIN" "$ETC" "$(dirname "$UNIT")"
 install -m 0755 "$observer" "$BIN/observer"
 install -m 0755 "$status" "$BIN/observer-status"
+install -d -m 0755 "$DESTDIR/usr/local/sbin"
+install -m 0755 deploy/sentinelpot-setup "$DESTDIR/usr/local/sbin/sentinelpot-setup"
 install -m 0644 deploy/observer.service "$UNIT"
 if [ -e "$ETC/observer.conf" ]; then
     echo "Keeping existing $ETC/observer.conf"
@@ -72,6 +74,9 @@ fi
 cat <<TEXT
 
 Installed. The default configuration listens on 127.0.0.1:8089 only.
+
+Easiest: answer a few questions with   sudo sentinelpot-setup
+Or by hand:
 
   1. Edit    $ETC/observer.conf
   2. Check   observer --check --config /etc/sentinelpot/observer.conf
